@@ -53,6 +53,24 @@ the code you need, and combine several experiments into one run_gradient_test. C
 AGENT = COMMON + TESTING + SYMBOLIC + RULES
 AGENT_NO_Z3 = COMMON + TESTING + RULES
 
+# Multi-claim conditions (PREREGISTRATION.md deviation 14): the same prompts plus one paragraph; the budgets are unchanged.
+MULTI = """
+Several bugs: a kernel may contain more than one independent defect. You may report up to 3 distinct bug claims: different
+mechanisms or code paths, not the same defect at different inputs. After you confirm a bug (replay reports a violation),
+keep it as a claim and keep looking for other defects in the rest of the kernel; submit when you have checked the
+remaining hypotheses or your budget runs low. Each claim needs its own counterexample input spec that replays and its own
+location; list the claims in submit_verdict's "claims" (most confident first). The verdict is "bug" if you submit at least
+one claim.
+"""
+
+MULTI_STATIC = """
+Several bugs: a kernel may contain more than one independent defect. You may report up to 3 distinct bug claims: different
+mechanisms or code paths, not the same defect at different inputs. After you find one bug, keep reviewing the rest of the
+kernel for other defects before you submit. Each claim needs its own concrete counterexample input spec (format:
+oracle/inputs.py) that you expect to trigger it and its own location; list them in submit_verdict's "claims" (most
+confident first). The harness replays every claim after you finish. The verdict is "bug" if you submit at least one claim.
+"""
+
 NO_Z3_NOTE = "\n(No solver tools are available in this configuration; proof_status must be \"none\".)\n"
 
 STATIC = COMMON + """
@@ -61,6 +79,15 @@ submit_verdict. If you claim a bug you must give a concrete counterexample input
 to trigger it; the harness will replay it after you finish. Report the defect location as liger/src/...:<line>.
 Budget: at most {max_calls} tool calls (submit_verdict included). proof_status must be "none".
 """
+
+
+AGENT_MULTI = AGENT + MULTI
+STATIC_MULTI = STATIC + MULTI_STATIC
+
+# Sent once by the harness in full_multi, after the first tool result that confirms a violation (a replay that
+# reproduces, or a replayed Z3 witness).
+KEEP_LOOKING = ("Harness: a violation was confirmed. If it is a real defect, keep that spec as a claim. Then keep looking for "
+                "other, distinct defects (a different mechanism or code path) before you submit; up to 3 claims in total.")
 
 
 def user_message(task_md: str, kernel: str) -> str:

@@ -129,7 +129,7 @@ Every run appends one scored line to `results/runs.jsonl` and saves its full tra
 .venv/bin/python scripts/show_trace.py results/traces/<run_id>.json
 ```
 
-More examples. Instances are listed in `benchmark/instances.json`; `--condition` is `full`, `no_z3` (agent without Z3) or `static` (reads code only, never executes):
+More examples. Instances are listed in `benchmark/instances.json`; `--condition` is `full`, `no_z3` (agent without Z3) or `static` (reads code only, never executes), or `full_multi` / `static_multi` (up to 3 bug claims per run; deviation 14):
 ```bash
 .venv/bin/python scripts/run_agent.py --instance tvd@559d33e7               # fixed commit; expect "correct_no_bug"
 .venv/bin/python scripts/run_agent.py --instance ce@8c7a5078 --condition static
@@ -197,6 +197,62 @@ P1's tie comes from V = 1 (both distributions softmax over one column, so every 
 .venv/bin/python scripts/random_budget.py p1      # -> results/random_budget/{p1.md,p1_ties.json} (~7 min)
 ```
 
+### Code-path coverage rule for proofs (PREREGISTRATION.md deviation 13)
+E11's three false proofs were correct for their small cases, which run only RMSNorm's row kernels. E11's bug is in the block kernel that Liger launches from 32768 rows. The coverage rule withholds a proof unless the symbolic cases launch every Triton kernel the real kernel launches on its in-scope domain:
+- **Domain:** 100 sampled specs plus size probes at the launchers' thresholds.
+- **Cases:** each case runs with 2 value seeds and with the upstream gradient all ones or randn, since a case quantifies over both.
+
+All 314 logged `equivalence_check` calls are re-scored offline, reusing their Z3 and conformance results.
+
+| Real-bug set, full agent | Proofs | False proofs |
+|---|---|---|
+| Logged (preregistered crediting) | 15 | 3 (E11) |
+| With the coverage rule | 12 | 0 |
+
+The rule withholds E11's three false proofs and also the three correct proofs on `rms_norm@7d54ff88`. The cases are capped at 96 symbols, so no RMSNorm case reaches 32768 rows. TVD, FL-CE, KL-div and JSD launch the same kernels at every size, so their 12 proofs stand. Two proof calls on buggy commits (B5: a side effect; E1: float16 precision) launch the same kernels as their cases, so the rule cannot catch them. Both runs reported a bug, so neither counted as a false proof.
+```bash
+.venv/bin/python scripts/coverage_rescore.py paths   # runs the kernels on domain specs and cases (~40 min, CPU interpreter)
+.venv/bin/python scripts/coverage_rescore.py score   # offline re-score -> results/coverage/{tables.md,summary.json}
+```
+
+### The sparsemax flag on `8d4fba6d`: a real bug, not yet reported upstream
+The one unexplained flag on a fixed commit (a full-agent run on `sparsemax@8d4fba6d`) reproduces, and the bug is still on Liger's main branch (`48edc700`).
+- **Minimal input:** float32 `[30000] + [0] * 10824`, where the kernel returns 15000.5 and the exact output is 1. Two independent float64 implementations agree on the exact output.
+- **Cause:** #1545 (E2's fix) subtracts the row max before the float32 `tl.cumsum`. For long rows whose other entries are equal, the shifted values are a non-round constant, and the prefix sum gathers rounding error until positions far down the row pass the support test. `k = tl.sum(support)` counts them.
+- **Before #1545:** commit `864fe141` gets these rows right but fails #1545's own examples.
+
+The Triton CPU interpreter evaluates `tl.cumsum` sequentially, so it fails on more rows than a GPU would. `N1_sparsemax_scan_model.py` replays the kernel in the order Triton's GPU scan uses, checked against the LLVM IR Triton emits for sm_80. In that order the flagged row is correct, but a row with one unmasked entry and a `-1e4` mask at 65536 columns still fails in 15% of random rows (row 0 of causal sparsemax attention); before #1545 it fails in 0%. Not run on a GPU.
+
+Counting only the leading run of the support fixes every case, and open PR #1720, which removes the cumsum, does too. A draft issue (not filed) is in `harness_only/issues/DRAFT_sparsemax_masked_row.md`.
+```bash
+scripts/harness/in_tree.sh 8d4fba6d .venv/bin/python harness_only/repros/N1_sparsemax_masked_row.py   # exit 1 = bug manifests
+.venv/bin/python harness_only/repros/N1_sparsemax_scan_model.py                                       # GPU scan-order model
+```
+
+### Several bug claims per run (PREREGISTRATION.md deviation 14)
+On E1, E2, E9 and P3 the testing agent reported the easier co-resident bug and stopped. `full_multi` and `static_multi` let the full agent and static review submit up to 3 distinct claims, each with its own replayable spec, and tell them to keep looking after the first. The full agent also gets one harness note after its first confirmed violation. They were run 3 times on the 8 focus commits only (E1, E2, E9 and P3, buggy and fixed; 48 runs, $10.0). The other 21 CPU-runnable commits are not run yet; at about $0.21 per run they would cost about $27.
+
+| Focus commits: 12 buggy / 12 fixed runs | Detection | Target (claim 1 alone) | False alarms / flags | Claims per run | $/run |
+|---|---|---|---|---|---|
+| Full agent, up to 3 claims | 12 | 6 (5) | 0 / 10 | 1.33 | 0.21 |
+| Full agent, 1 claim (published) | 12 | 2 (2) | 0 / 12 | 1.00 | 0.20 |
+| Static review, up to 3 claims | 11 | 6 (3) | 0 / 11 | 1.54 | 0.21 |
+| Static review, 1 claim (published) | 11 | 6 (6) | 0 / 12 | 0.96 | 0.20 |
+
+Target runs per pair (of 3), multi vs single claim: E1 full 2 vs 0, static 2 vs 3; E2 full 1 vs 0, static 1 vs 0; E9 0 everywhere; P3 full 3 vs 2, static 3 vs 3.
+- **Full agent:** target detection goes from 2 to 6. Only 1 of the 4 extra comes from a later claim (E1, claim 2); in the other 3 the labeled bug is claim 1.
+- **Static review:** target detection stays at 6, but claim 1 is the target in only 3 runs. It now often lists the co-resident bug first, and later claims recover E2 once and P3 twice.
+- **Formatting:** 3 runs (one E1 static run and both conditions' run 1 on GroupNorm's fixed commit) passed `claims` as a JSON string with an unbalanced brace, so they count as no claim. With the brace removed, the E1 claim replays and is the target (not credited). No single-claim run had such a failure.
+- **E9:** no condition reports E9's labeled bug under the preregistered target rule. All 3 `static_multi` runs and 1 published static run do name it (float16 `X*X` and its sums at `group_norm.py:67-75`, the lines E9's fix upcasts). Their float16 inputs also trip the co-resident bfloat16 dW/dB cast on the fixed commit, so the rule scores them as the co-resident bug. A field-level rule (not preregistered: some field that fails on the buggy commit passes on the fixed one) counts them; it changes no other result. The full agent never reached the overflow.
+- **False alarms:** none. Every claim on a fixed commit replays.
+
+```bash
+KV_BACKEND=cpu OUT=results/multi TAG=multi EXEC_CONDS=full_multi STATIC_CONDS=static_multi STREAMS=4 MIN_CREDIT=12 \
+  INSTANCES="ce@91ae44ae ce@be1cdc17 sparsemax@864fe141 sparsemax@1baabcf8 group_norm@f8546cd2 group_norm@387698b5 flce@e44a5fe8 flce@9ac26bb8" \
+  scripts/gpu/final_batch.sh agents            # 48 runs, ~$10; stops starting runs below $MIN_CREDIT of key credit
+.venv/bin/python scripts/summarize_multi.py    # -> results/multi/{tables.md,summary.json}, with target and field-level replays
+```
+
 ### Midway evaluation (GPU)
 The midway numbers come from `results/runs.jsonl` (tag `midway-prelim`) and `results/gpu/`:
 ```bash
@@ -236,9 +292,9 @@ The agent needs outbound HTTPS to `openrouter.ai` from the compute node; `phase1
 | `benchmark/` | `instances.json` (31 kernel@commit instances: 9 original, 22 expansion), `mutants.json` (27 mutant instances: 11 original, 16 expansion) and, per kernel, the **agent-visible** `task.md`, `entry.py` and `reference.py` (13 kernels; the expansion kernels' oracle metadata is in `oracle/kernels_ext/`) |
 | `baselines/` | `random_testing.py` (the random-testing baseline) |
 | `harness_only/` | ground truth the agent never sees: `labels.json` (buggy/fixed, bug class, fix lines), `mutants/` (mutant labels, candidates, kill-battery validation), issue and fix text, minimal repros, targeted specs, benchmark-construction records |
-| `scripts/` | tree export and verification, batch drivers (`gpu/`, including `final_batch.sh`), mutant generation (`mutants/`), harness tools (`harness/`), `summarize_final.py` and `plot_final.py`, `random_budget.py` (random testing with more budget), demo helpers (`demo/`) |
+| `scripts/` | tree export and verification, batch drivers (`gpu/`, including `final_batch.sh`), mutant generation (`mutants/`), harness tools (`harness/`), `summarize_final.py` and `plot_final.py`, `random_budget.py` (random testing with more budget), `coverage_rescore.py` (code-path coverage rule for proofs), `summarize_multi.py` (multi-claim conditions), demo helpers (`demo/`) |
 | `tests/` | math checks of the four references (`pytest tests`) |
-| `results/` | `final/` and `final_mutants/` (final runs, random testing, tables), `expansion/`, `expansion_mutants/` and `combined/` (the expansion set), `random_budget/` (random testing with more budget), `traces/` (every agent run), midway runs, calibration (`calibration_ext/` for the expansion kernels), GPU logs |
+| `results/` | `final/` and `final_mutants/` (final runs, random testing, tables), `expansion/`, `expansion_mutants/` and `combined/` (the expansion set), `random_budget/` (random testing with more budget), `coverage/` (proof re-score under the coverage rule), `multi/` (multi-claim conditions), `traces/` (every agent run), midway runs, calibration (`calibration_ext/` for the expansion kernels), GPU logs |
 
 The agent only ever gets a sandbox containing the exported tree, `task/` and the oracle helpers. Inside it there is no network, no file access outside the sandbox and no process spawning; `agent/sandbox.py` documents the guard.
 

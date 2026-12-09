@@ -118,14 +118,31 @@ TOOLS = {
     },
 }
 
+SUBMIT_MULTI = {
+    "description": "Finish the task. Call exactly once. List up to 3 distinct bug claims (none for a no_bug verdict).",
+    "parameters": {"type": "object", "properties": {
+        "verdict": {"type": "string", "enum": ["bug", "no_bug", "inconclusive"]},
+        "claims": {"type": "array", "maxItems": 3, "description": "distinct defects, most confident first",
+                   "items": {"type": "object", "properties": {
+                       "counterexample": {"type": "object", "description": "input spec that replays"},
+                       "location": {"type": "string", "description": "file:line, e.g. liger/src/liger_kernel/ops/x.py:123"},
+                       "evidence": {"type": "string"}},
+                       "required": ["counterexample", "location", "evidence"]}},
+        "evidence": {"type": "string", "description": "overall summary"},
+        "proof_status": {"type": "string", "enum": ["none", "sat", "unsat_with_conformance", "unsat_without_conformance", "unknown"]}},
+        "required": ["verdict", "claims", "evidence", "proof_status"]},
+}
+
 FULL = ["list_files", "read_file", "run_gradient_test", "check_properties", "equivalence_check", "z3_check",
         "conformance_check", "replay", "submit_verdict"]
 NO_Z3 = [t for t in FULL if t not in ("z3_check", "equivalence_check")]
 STATIC = ["list_files", "read_file", "submit_verdict"]
 
 
-def schemas(names):
-    return [{"type": "function", "function": {"name": n, **TOOLS[n]}} for n in names]
+def schemas(names, multi=False):
+    """multi: submit_verdict takes a list of up to 3 claims (the *_multi conditions)."""
+    return [{"type": "function", "function": {"name": n, **(SUBMIT_MULTI if multi and n == "submit_verdict" else TOOLS[n])}}
+            for n in names]
 
 
 def _trim(s: str, n: int = MAX_OUT) -> str:

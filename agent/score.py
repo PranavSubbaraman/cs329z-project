@@ -151,3 +151,66 @@ def score(record: dict) -> dict:
     if out.get("outcome") == "detection":
         out["detection_via_z3_witness"] = sym["witness_replayed"]
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Multi-claim conditions (PREREGISTRATION.md deviation 14): up to 3 claims per run, each scored like a single claim.
+# ---------------------------------------------------------------------------------------------------------------------
+def score_claim(kernel: str, commit: str, pair: dict, side: str, claim: dict) -> dict:
+    """One claim: trusted replay of its counterexample (+ the kill criterion for mutants), localization on buggy commits."""
+    ce = claim.get("counterexample")
+    rep = trusted_replay(kernel, commit, ce) if isinstance(ce, dict) and ce else \
+        {"reproduces": False, "replay_error": "no counterexample given"}
+    out = {"replay": rep, "location": claim.get("location")}
+    replays = bool(rep.get("reproduces"))
+    if side == "buggy" and replays and pair.get("base_commit"):
+        base = trusted_replay(kernel, pair["base_commit"], ce)
+        out["base_replay"] = {"reproduces": base.get("reproduces"), "violations": base.get("violations")}
+        if not sorted(set(rep.get("violations") or []) - set(base.get("violations") or [])):
+            replays = False
+            out["preexisting"] = True
+    out["replays"] = replays
+    out["localized"] = localized(claim.get("location"), pair) if side == "buggy" and replays else False
+    return out
+
+
+def _single_outcome(side: str, verdict: str, claim_score: dict | None) -> str:
+    """The single-claim outcome of score(), from one scored claim (None: no claim)."""
+    if claim_score is not None:
+        if side == "buggy":
+            return "detection" if claim_score["replays"] else (
+                "miss_preexisting_bug" if claim_score.get("preexisting") else "miss_unconfirmed_claim")
+        return "possible_new_bug" if claim_score["replays"] else "false_alarm"
+    if verdict == "no_bug":
+        return "miss" if side == "buggy" else "correct_no_bug"
+    return "miss" if side == "buggy" else "inconclusive"
+
+
+def score_multi(record: dict) -> dict:
+    pair, side = labels()[(record["kernel"], record["commit"])]
+    v = record["verdict"] or {}
+    claims = v.get("claims") or []
+    cs = [score_claim(record["kernel"], record["commit"], pair, side, c) for c in claims]
+    rep = [c["replays"] for c in cs]
+    out = {"pair_id": pair["pair_id"], "bug_class": pair["bug_class"], "side": side, "verdict": v.get("verdict", "inconclusive"),
+           "n_claims": len(cs), "claims": cs, "replaying_claims": sum(rep), "unconfirmed_claims": len(rep) - sum(rep)}
+    if side == "buggy":
+        out["outcome"] = "detection" if any(rep) else _single_outcome(side, out["verdict"], cs[0] if cs else None)
+        out["localized"] = any(c["localized"] for c in cs)
+    else:
+        out["false_alarm"] = any(not r for r in rep)   # at least one claim that does not replay
+        out["flag"] = any(rep)                          # at least one claim that replays: a real bug on the fixed commit
+        out["outcome"] = ("false_alarm" if out["false_alarm"] else "possible_new_bug" if out["flag"]
+                          else _single_outcome(side, out["verdict"], None))
+        if out["flag"]:
+            out["known_other_bugs_here"] = pair.get("known_other_bugs", {}).get(record["commit"][:8], [])
+    out["first_claim"] = {"outcome": _single_outcome(side, out["verdict"], cs[0] if cs else None),
+                          "localized": bool(cs and cs[0]["localized"])}
+    sym = symbolic_summary(record.get("trace"))
+    out["symbolic"] = sym
+    ps = v.get("proof_status")
+    if out["verdict"] == "no_bug" and ps == "unsat_with_conformance":
+        out["proof"] = ("proof" if side == "fixed" else "false_proof") if sym["equiv_proof"] else "claimed_but_unsupported"
+    elif out["verdict"] == "no_bug" and sym["equiv_proof"]:
+        out["proof"] = ("proof" if side == "fixed" else "false_proof") + "_not_claimed"
+    return out

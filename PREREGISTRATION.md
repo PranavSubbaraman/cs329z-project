@@ -241,3 +241,59 @@ been revised before any baseline run, and the revision recorded here.
       used when their logs cover the plan's budget; the others are kept in `results/random_budget/runs/` and listed
       but not scored.
     - Reported as a supplementary analysis; the budget-matched comparison stays the primary random-testing result.
+13. **2026-12-08, proof crediting: a code-path coverage rule, applied offline after the final and expansion results.**
+    - Why: E11's three credited proofs were correct for the small cases they covered, but those cases run only RMSNorm's
+      row kernels, and E11's bug is in the block kernel that Liger launches from 32768 rows.
+    - Rule: an `equivalence_check` proof additionally requires that every Triton kernel the real kernel launches on
+      its in-scope domain is also launched by at least one instantiation of the call's symbolic cases. A path is a
+      Triton kernel, identified by name, launched in the forward or the backward pass.
+    - Domain paths: kernels launched on the instance's tree for 100 specs from `oracle.sample` (seeds 50000-50099),
+      plus 15-56 size probes per kernel at the launchers' thresholds and the domain extremes (e.g. RMSNorm at 32767,
+      32768 and 65536 rows).
+    - Case paths: a case fixes shapes, integer tensors and kwargs, and quantifies over the floating values and the
+      upstream gradient. Each case therefore runs with 2 value seeds x 2 upstream gradients (all ones; randn). With
+      ones alone, CE's `element_mul_kernel`, which runs only when the upstream gradient is not 1, would never be
+      covered.
+    - How: all 314 logged calls (168 full-agent runs) are re-scored, reusing the logged Z3 and conformance results.
+      The rule only adds a conjunct, so only the 21 calls with `proof=true` can change. Run-level outcomes are then
+      recomputed with `agent/score.py`'s crediting (`scripts/coverage_rescore.py`, `scripts/harness/launch_paths.py`).
+    - Result: on the real-bug set, credited proofs go from 15 to 12 and false proofs from 3 to 0. E11's three false
+      proofs are withheld because the cases never launch the block kernels, and so are the three correct proofs on
+      `rms_norm@7d54ff88`. Those six runs become `claimed_but_unsupported`. The mutants are unchanged (0 proofs,
+      0 false proofs). A stricter variant gives the same numbers: there, every per-call set of launched kernels seen
+      on the domain must also appear on the cases.
+    - Not caught: two proof calls on buggy commits survive the rule, B5 (a side effect on the input) and E1 (float16
+      precision). Both run the same kernels as their cases, so no kernel-level rule can catch them, and both runs
+      reported a bug, so neither counted as a false proof.
+    - Reported as a supplementary analysis. The preregistered crediting (deviation 6) stays the primary proof
+      metric, and the online scorer (`agent/score.py`) is unchanged.
+14. **2026-12-08, two multi-claim conditions (after the final and expansion results; protocol fixed before any run).**
+    - Why: on three expansion commits (E1, E2, E9), and at P3, a testing agent submitted the easier co-resident bug and
+      stopped, so its target-bug detection fell below static review's. A single-claim protocol cannot tell "did not find
+      the target" from "found something else first".
+    - Conditions: `full_multi` and `static_multi` are the full agent and static review with one added prompt paragraph
+      (`agent/prompts.py`, `MULTI` / `MULTI_STATIC`). Each may submit up to 3 distinct bug claims, each with its own
+      replayable counterexample spec and location, through `submit_verdict`'s `claims` list. A fourth claim is dropped.
+      Each is told to keep looking after its first bug. `full_multi` also gets one harness message after its first
+      tool result that confirms a violation: a `replay` that reproduces, or a replayed Z3 witness. Static review
+      cannot execute, so it gets the instruction in its prompt only. Tools, model, budgets (25 tool calls, 10 minutes),
+      oracle, sandbox and the full agent's protocol gate are unchanged.
+    - Runs: 3 per condition on each of the 29 CPU-runnable real-bug commits (15 buggy, 14 fixed; 174 runs), CPU
+      interpreter, with the job order shuffled with the same fixed seed as the final runs.
+      - As run (2026-12-08): the 8 focus commits only (E1, E2, E9 and P3, buggy and fixed; 48 runs, $10.0). The API
+        budget left after them is held for the demo. The other 21 commits are not run yet, so every multi-claim number
+        is on the focus commits and is compared with the published single-claim runs on the same commits.
+      - Found after the runs: 3 of the 48 runs passed `claims` as a JSON-encoded string with an unbalanced brace, so
+        they count as submitting no claim, as logged. `normalize_multi` now parses a `claims` string that is valid
+        JSON; no logged run changes. A field-level target rule is reported as a sensitivity check (not
+        preregistered): a claim is a target hit if a field or violation that fails on the buggy commit passes on the
+        fixed one. It differs from the rule above only when the claim's input also trips a co-resident bug on the
+        fixed commit (E9).
+    - Scoring (`agent/score.py:score_multi`): every claim goes through the same trusted replay as a single claim.
+      - A buggy run is a detection if at least one claim replays, and a target detection if a replaying claim does not
+        also violate on the fixed commit.
+      - A fixed run is a false alarm if at least one claim does not replay, and a flag if at least one claim replays.
+      - First-claim-only scores apply the single-claim rules to claim 1 of the same runs.
+      - Also reported: claims per run and unconfirmed claims, overall and on the focus commits (E1, E2, E9, P3), next to
+        the published single-claim full and static runs (`scripts/summarize_multi.py`).
+    - Reported as a supplementary analysis; the preregistered single-claim conditions stay primary.

@@ -3,6 +3,7 @@
     python scripts/run_agent.py --instance tvd@39adfeef                 # full agent
     python scripts/run_agent.py --instance tvd@559d33e7 --condition no_z3
     python scripts/run_agent.py --instance ce@8c7a5078 --condition static --runs 3
+    python scripts/run_agent.py --instance ce@91ae44ae --condition full_multi   # up to 3 claims (deviation 14)
 
 Needs OPENROUTER_API_KEY (env or .env) and the exported tree (python scripts/export_trees.py). Appends one line per run to
 results/runs.jsonl and saves the full trace to results/traces/<run_id>.json.
@@ -18,14 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agent.loop import run_agent  # noqa: E402
-from agent.score import score  # noqa: E402
+from agent.score import score, score_multi  # noqa: E402
 from scripts.env_report import env_record  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--instance", required=True)
-    ap.add_argument("--condition", default="full", choices=["full", "no_z3", "static"])
+    ap.add_argument("--condition", default="full", choices=["full", "no_z3", "static", "full_multi", "static_multi"])
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--run-index", type=int, default=0, help="index of the first run (for runs scheduled one at a time)")
     ap.add_argument("--tag", default="")
@@ -46,7 +47,7 @@ def main():
         rec["env"] = env_record()
         rec["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if not a.no_score:
-            rec["score"] = score(rec)
+            rec["score"] = score_multi(rec) if a.condition.endswith("_multi") else score(rec)
         Path(a.runs_file).parent.mkdir(parents=True, exist_ok=True)
         with open(a.runs_file, "a") as f:
             f.write(json.dumps(rec, default=str) + "\n")

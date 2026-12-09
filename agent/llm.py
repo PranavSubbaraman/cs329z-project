@@ -196,3 +196,15 @@ def _ssl_context() -> ssl.SSLContext:
 
 def record_to_dict(rec: CallRecord) -> dict:
     return asdict(rec)
+
+
+def key_limit_remaining() -> float | None:
+    """Spend left on this API key's limit (OpenRouter /api/v1/key), or None if the key has no limit or the call fails."""
+    try:
+        req = urllib.request.Request("https://openrouter.ai/api/v1/key",
+                                     headers={"Authorization": f"Bearer {load_api_key()}"})
+        with urllib.request.urlopen(req, timeout=20, context=_ssl_context()) as r:
+            v = json.loads(r.read()).get("data", {}).get("limit_remaining")
+        return None if v is None else float(v)
+    except Exception:
+        return None

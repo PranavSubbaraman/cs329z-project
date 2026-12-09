@@ -35,15 +35,22 @@ PYEOF
 run_one() {  # instance condition k gpu
   local f="$OUT/runs_parts/${1}_${2}_${3}"
   [ -s "$f.jsonl" ] && { echo "skip $1 $2 $3 (done)"; return; }
+  # MIN_CREDIT (USD): start a run only while at least this much is left on the API key's limit (in-flight runs finish)
+  if [ -n "${MIN_CREDIT:-}" ] && ! "$PY" -c "import sys; from agent.llm import key_limit_remaining as k; r = k(); \
+      sys.exit(0 if r is None or r >= float(sys.argv[1]) else 1)" "$MIN_CREDIT"; then
+    echo "$(date -u +%FT%TZ) skip $1 $2 $3 (less than \$$MIN_CREDIT left on the key)"; return
+  fi
   CUDA_VISIBLE_DEVICES="$4" OMP_NUM_THREADS=2 "$PY" scripts/run_agent.py --instance "$1" --condition "$2" --run-index "$3" \
       --tag "$TAG" --runs-file "$f.jsonl" > "$f.log" 2>&1
   echo "$(date -u +%FT%TZ) done $1 $2 $3 rc=$?"
 }
-export -f run_one; export OUT PY TAG
+export -f run_one; export OUT PY TAG MIN_CREDIT
 case "${1:-}" in
   agents)
-    jobs_for full no_z3 > "$OUT/gpu_jobs.txt"
-    jobs_for static > "$OUT/static_jobs.txt"
+    # EXEC_CONDS / STATIC_CONDS select the conditions (default: the preregistered full no_z3 / static; the multi-claim
+    # conditions of deviation 14 use EXEC_CONDS=full_multi STATIC_CONDS=static_multi)
+    jobs_for ${EXEC_CONDS:-full no_z3} > "$OUT/gpu_jobs.txt"
+    jobs_for ${STATIC_CONDS:-static} > "$OUT/static_jobs.txt"
     # STREAMS serial execution streams (default 2, one per GPU; on CPU more streams can share the cores)
     S="${STREAMS:-2}"
     for ((s = 0; s < S; s++)); do
