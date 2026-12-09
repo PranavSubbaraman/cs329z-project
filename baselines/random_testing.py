@@ -7,6 +7,9 @@ and/or a spec count.
 With --base-commit (mutants; PREREGISTRATION.md deviation 9) testing is differential: a violating spec is replayed on
 the base commit and testing continues unless the mutant shows a violation the base does not show on the same spec
 (the kill criterion). Base replays are not charged to the budget.
+--until-all stops only when every given budget is spent (both the seconds and the spec count), and --progress appends
+each spec's log entry to a JSONL file as it runs; scripts/random_budget.py uses both to read several budgets off one run
+(the spec sequence of a seed does not depend on the budget).
 Run against one tree:
   KV_KERNEL=tvd KV_TASK_DIR=benchmark/kernels/tvd scripts/harness/in_tree.sh <commit> python baselines/random_testing.py \
       --seed 0 [--gpu-seconds 45] [--max-specs 200] --out results/.../random_tvd@<commit>.json
@@ -49,7 +52,7 @@ class BaseReplayer:
 
 
 def run(seed: int, gpu_seconds: float | None, max_specs: int | None, compile_every: int = 10,
-        base_commit: str | None = None) -> dict:
+        base_commit: str | None = None, until_all: bool = False, progress: str | None = None) -> dict:
     k = kernel_name()
     kernel_fn, ref_fn = load_task()
     base = BaseReplayer(base_commit) if base_commit else None
@@ -59,10 +62,15 @@ def run(seed: int, gpu_seconds: float | None, max_specs: int | None, compile_eve
     no_compile = [p for p in PROPERTIES if p != "compile_matches_eager"]
     found = None
     log = []
+    if until_all and gpu_seconds is None and max_specs is None:
+        raise ValueError("--until-all needs --gpu-seconds and/or --max-specs")
+    prog = open(progress, "a") if progress else None
     while True:
-        if gpu_seconds is not None and used >= gpu_seconds:
-            break
-        if max_specs is not None and n >= max_specs:
+        spent = [gpu_seconds is not None and used >= gpu_seconds, max_specs is not None and n >= max_specs]
+        if until_all:
+            if all(s for s, b in zip(spent, (gpu_seconds, max_specs)) if b is not None):
+                break
+        elif any(spent):
             break
         spec = sample(k, rng, seed + n)
         checks = ["grad_compare"] + (PROPERTIES if compile_every and n % compile_every == 0 else no_compile)
@@ -71,7 +79,8 @@ def run(seed: int, gpu_seconds: float | None, max_specs: int | None, compile_eve
         dt = time.time() - t1
         used += dt
         n += 1
-        log.append({"i": n - 1, "violations": r["violations"], "errors": r["errors"][:2], "seconds": round(dt, 3)})
+        log.append({"i": n - 1, "violations": r["violations"], "errors": r["errors"][:2], "seconds": round(dt, 3),
+                    "used": round(used, 6)})
         new = r["violations"]
         if r["reproduces"] and base is not None:
             bv = base.violations(spec, checks)
@@ -79,7 +88,11 @@ def run(seed: int, gpu_seconds: float | None, max_specs: int | None, compile_eve
             log[-1]["base_violations"] = bv
             if not new:
                 n_preexisting += 1
+                if prog:
+                    prog.write(json.dumps(log[-1]) + "\n"); prog.flush()
                 continue
+        if prog:
+            prog.write(json.dumps(log[-1] | {"hit": bool(r["reproduces"])}) + "\n"); prog.flush()
         if r["reproduces"]:
             found = {"spec": spec, "violations": r["violations"], "new_violations": new, "spec_index": n - 1,
                      "grad_items": [{x: it.get(x) for x in ("name", "max_rel_err", "ratio", "passed", "reason")}
@@ -88,8 +101,11 @@ def run(seed: int, gpu_seconds: float | None, max_specs: int | None, compile_eve
             break
     if base is not None:
         base.close()
+    if prog:
+        prog.close()
     return {"method": "random_testing", "kernel": k, "tree": os.path.basename(os.environ.get("LIGER_TREE", "")),
-            "seed": seed, "budget": {"gpu_seconds": gpu_seconds, "max_specs": max_specs}, "base_commit": base_commit,
+            "seed": seed, "budget": {"gpu_seconds": gpu_seconds, "max_specs": max_specs, "until_all": until_all},
+            "base_commit": base_commit,
             "n_preexisting_violations": n_preexisting,
             "verdict": "bug" if found else "no_bug", "counterexample": found,
             "specs_run": n, "gpu_seconds_used": round(used, 3), "wall_seconds": round(time.time() - t0, 3),
@@ -102,9 +118,12 @@ def main():
     ap.add_argument("--gpu-seconds", type=float, default=None)
     ap.add_argument("--max-specs", type=int, default=None)
     ap.add_argument("--base-commit", default=None, help="differential against this commit (mutants)")
+    ap.add_argument("--until-all", action="store_true", help="stop only when every given budget is spent")
+    ap.add_argument("--progress", default=None, help="append each spec's log entry to this JSONL file")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    res = run(a.seed, a.gpu_seconds, a.max_specs, base_commit=a.base_commit)
+    res = run(a.seed, a.gpu_seconds, a.max_specs, base_commit=a.base_commit, until_all=a.until_all,
+              progress=a.progress)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(res, indent=1, default=str) + "\n")
     print(json.dumps({k: res[k] for k in ("kernel", "tree", "seed", "verdict", "specs_run", "gpu_seconds_used")}

@@ -214,3 +214,30 @@ been revised before any baseline run, and the revision recorded here.
       the expansion's agent runs use four serial execution streams instead of two (12 cores, two threads per run) and
       random testing may run in parallel shards; budgets are unchanged (wall-clock limit per agent run, execution
       seconds matched per random run).
+12. **2026-12-08, random testing with more budget (after the final results; protocol fixed before any run at the larger
+    budgets was read, then reduced once, as recorded below).**
+    - Why: at the matched budget random testing ran as few as 1-21 specs on some instances (2-21 on P1), so its misses
+      may reflect the budget rather than the sampler.
+    - What: random testing with the same seeds (1000*k for full-agent run k) at 3x and 5x the matched agent run's
+      execution seconds on every CPU-runnable real-bug instance (7 original, 22 expansion) and all 27 mutants, plus a
+      200-spec cap with no time limit on TVD (P1, its fixed commit, the TVD mutants). Fixed commits get one seed
+      (seed 0); buggy commits and mutants get all three. Scored exactly like the matched runs: trusted replay of the
+      counterexample, the kill criterion for mutants, target replay on the fixed commit, flags on fixed commits.
+    - How: a seed's spec sequence does not depend on the budget, and a run stops at its first violation, so the
+      outcome at every budget is a prefix of one long run. A 1x run that already found a violation finds the same one
+      at every larger budget and is reused (this covers every mutant killed at 1x, so only missed mutant runs are
+      re-run). Every other planned run is executed once to the largest budget, logging cumulative execution seconds
+      per spec, and each budget is read off with the stop check `random_testing.py` applies before every spec
+      (`scripts/random_budget.py`). The 1x budget read off the re-run runs is compared with the published 1x runs as
+      a check. 8 parallel workers on the CPU interpreter (two threads each).
+    - P1: each seed's first 20,000 specs are sampled and materialized without running the kernel; the specs with an
+      exact tie (p == q in a row that is not ignored) are executed on the buggy and the fixed commit with random
+      testing's checks. Reported: the index and shape of the first tie per seed, and the route ties come through
+      (V = 1 or otherwise).
+    - Reduction (2026-12-08, at the author's request, to cut compute): the first version used 10x the seconds and a
+      200-spec cap on every instance, all three seeds on fixed commits, and re-ran every run. It was stopped after 17
+      of its 168 long runs had finished and their verdicts had been printed; the plan above replaced it. The reduction
+      changes which runs are executed and the top budget, not the scoring. First-version runs that the plan needs are
+      used when their logs cover the plan's budget; the others are kept in `results/random_budget/runs/` and listed
+      but not scored.
+    - Reported as a supplementary analysis; the budget-matched comparison stays the primary random-testing result.

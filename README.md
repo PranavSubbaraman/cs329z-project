@@ -180,6 +180,23 @@ After the final runs, the benchmark was expanded with 11 more real-bug pairs (22
 ```
 To re-run it: `KV_BACKEND=cpu OUT=$PWD/results/expansion TAG=expansion STREAMS=4 INSTANCES="<the 22 instances with \"set\": \"expansion\" in benchmark/instances.json>" scripts/gpu/final_batch.sh agents`, then `... random` with the same variables (`RANDOM_SHARDS=3` runs it in parallel), `OUT=$PWD/results/expansion_mutants TAG=expansion_mutants` with the 16 expansion mutants, and `.venv/bin/python scripts/harness/liger_tests_pairs.py` for Liger's own tests (differential: a test of the buggy commit's suite that fails on the buggy tree and passes on the fixed tree). A new pair is vetted with `scripts/harness/vet_pair.py --kernel <k> --pr <n> <spec.json>`.
 
+### Random testing with more budget (PREREGISTRATION.md deviation 12)
+Random testing is re-run with the same seeds at 3x and 5x the matched agent run's execution seconds, and with a 200-spec cap (no time limit) on TVD. A seed's spec sequence does not depend on the budget and a run stops at its first violation, so a 1x run that already found a violation is reused, every other run is executed once to the largest budget, and each budget is read off its per-spec log. Fixed commits get seed 0 only. Scoring is unchanged (trusted replay, kill criterion, target replay, flags).
+
+| Budget | Real bugs, pooled: detected (target) | False alarms / flags (14 fixed, seed 0) | Mutants, all 27 | P1 runs (of 3) |
+|---|---|---|---|---|
+| 1x (published) | 36/45 (28) | 0 / 3 | 72/81 | 0 |
+| 3x seconds | 41/45 (32) | 0 / 4 | 81/81 | 2 |
+| 5x seconds | 42/45 (33) | 0 / 4 | 81/81 | 2 |
+| 200 specs (TVD only) | | | | 3 |
+
+P1's tie comes from V = 1 (both distributions softmax over one column, so every element is 1.0 in both): the first tie is at spec 38, 134 and 40 for the three seeds (shapes [17, 1], [23, 1], [3, 1]), where the 1x runs stopped after 2-21 specs. Across 60,000 sampled specs, 1,412 of the 1,432 with a tie have V = 1; the rest are a saturated softmax at V = 2-5 or one element equal by chance at large V. The new real-bug detections on E11 are a known artifact of the CPU interpreter (the weight gradient is summed by one program, `sm_count = 1`), not E11.
+```bash
+.venv/bin/python scripts/random_budget.py run     # long runs -> results/random_budget/runs/ (~15 min with 8 workers)
+.venv/bin/python scripts/random_budget.py score   # -> results/random_budget/{tables.md,summary.json}
+.venv/bin/python scripts/random_budget.py p1      # -> results/random_budget/{p1.md,p1_ties.json} (~7 min)
+```
+
 ### Midway evaluation (GPU)
 The midway numbers come from `results/runs.jsonl` (tag `midway-prelim`) and `results/gpu/`:
 ```bash
@@ -219,9 +236,9 @@ The agent needs outbound HTTPS to `openrouter.ai` from the compute node; `phase1
 | `benchmark/` | `instances.json` (31 kernel@commit instances: 9 original, 22 expansion), `mutants.json` (27 mutant instances: 11 original, 16 expansion) and, per kernel, the **agent-visible** `task.md`, `entry.py` and `reference.py` (13 kernels; the expansion kernels' oracle metadata is in `oracle/kernels_ext/`) |
 | `baselines/` | `random_testing.py` (the random-testing baseline) |
 | `harness_only/` | ground truth the agent never sees: `labels.json` (buggy/fixed, bug class, fix lines), `mutants/` (mutant labels, candidates, kill-battery validation), issue and fix text, minimal repros, targeted specs, benchmark-construction records |
-| `scripts/` | tree export and verification, batch drivers (`gpu/`, including `final_batch.sh`), mutant generation (`mutants/`), harness tools (`harness/`), `summarize_final.py` and `plot_final.py`, demo helpers (`demo/`) |
+| `scripts/` | tree export and verification, batch drivers (`gpu/`, including `final_batch.sh`), mutant generation (`mutants/`), harness tools (`harness/`), `summarize_final.py` and `plot_final.py`, `random_budget.py` (random testing with more budget), demo helpers (`demo/`) |
 | `tests/` | math checks of the four references (`pytest tests`) |
-| `results/` | `final/` and `final_mutants/` (final runs, random testing, tables), `expansion/`, `expansion_mutants/` and `combined/` (the expansion set), `traces/` (every agent run), midway runs, calibration (`calibration_ext/` for the expansion kernels), GPU logs |
+| `results/` | `final/` and `final_mutants/` (final runs, random testing, tables), `expansion/`, `expansion_mutants/` and `combined/` (the expansion set), `random_budget/` (random testing with more budget), `traces/` (every agent run), midway runs, calibration (`calibration_ext/` for the expansion kernels), GPU logs |
 
 The agent only ever gets a sandbox containing the exported tree, `task/` and the oracle helpers. Inside it there is no network, no file access outside the sandbox and no process spawning; `agent/sandbox.py` documents the guard.
 
