@@ -1,0 +1,371 @@
+{
+ "run_id": "2cdafac99216",
+ "instance_id": "sparsemax@8d4fba6d",
+ "condition": "static",
+ "model": "anthropic/claude-sonnet-5.5",
+ "provider_prefs": {
+  "order": [
+   "anthropic"
+  ],
+  "allow_fallbacks": false,
+  "require_parameters": true
+ },
+ "max_calls": 25,
+ "max_seconds": 600,
+ "backend": "interpreter",
+ "events": [
+  {
+   "type": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "toolu_01Gj3UsPjbcvHAEK5mcGvsxC",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"liger/src/liger_kernel/ops/sparsemax.py\"}"
+     }
+    },
+    {
+     "id": "toolu_01FN4ryusRhonVmsWgxrsqAz",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"task/reference.py\"}"
+     }
+    }
+   ],
+   "llm": {
+    "t_start": 1796778025.071114,
+    "seconds": 1.345,
+    "model_requested": "anthropic/claude-sonnet-5.5",
+    "model_served": "anthropic/claude-sonnet-5.5",
+    "provider": "Anthropic",
+    "generation_id": "gen-1796778025-yp2nRS1uIyn0nUEMiye7",
+    "finish_reason": "tool_calls",
+    "prompt_tokens": 3448,
+    "completion_tokens": 117,
+    "cached_tokens": 3444,
+    "cache_write_tokens": 0,
+    "reasoning_tokens": 0,
+    "cost_usd": 0.0015224,
+    "n_tool_calls": 2,
+    "error": null
+   },
+   "t": 1.35
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "liger/src/liger_kernel/ops/sparsemax.py"
+   },
+   "result": "liger/src/liger_kernel/ops/sparsemax.py (lines 1-183 of 183)\n    1  from typing import Tuple\n    2  \n    3  import torch\n    4  import triton\n    5  import triton.language as tl\n    6  \n    7  from liger_kernel.ops.utils import calculate_settings\n    8  from liger_kernel.ops.utils import ensure_contiguous\n    9  \n   10  \n   11  @triton.jit\n   12  def _sparsemax_forward_kernel(\n   13      x_ptr,\n   14      x_stride_row,\n   15      sorted_x_ptr,\n   16      sorted_x_stride_row,\n   17      o_ptr,\n   18      o_stride_row,\n   19      n_cols,\n   20      BLOCK_SIZE: tl.constexpr,\n   21      num_warps: tl.constexpr,\n   22  ):\n   23      pid_row = tl.program_id(0).to(tl.int64)\n   24      ptr_x_data_row = x_ptr + pid_row * x_stride_row\n   25      ptr_sorted_x_data_row = sorted_x_ptr + pid_row * sorted_x_stride_row\n   26      ptr_output_row = o_ptr + pid_row * o_stride_row\n   27  \n   28      offs = tl.arange(0, BLOCK_SIZE)\n   29      mask = offs < n_cols\n   30  \n   31      z_sorted_block = tl.load(\n   32          ptr_sorted_x_data_row + offs,\n   33          mask=mask,\n   34          other=-float(\"inf\"),\n   35          cache_modifier=\".cg\",\n   36      ).to(tl.float32)\n   37  \n   38      # sparsemax is shift-invariant: subtract the row max so that a large common offset does not\n   39      # absorb the \"- 1\" in the threshold (rows whose max is not finite are left unshifted)\n   40      z_max = tl.load(ptr_sorted_x_data_row).to(tl.float32)\n   41      z_max = tl.where(tl.abs(z_max) < float(\"inf\"), z_max, 0.0)\n   42      z_sorted_block = z_sorted_block - z_max\n   43  \n   44      z_valid = tl.where(mask, z_sorted_block, 0.0)\n   45      cssv = tl.cumsum(z_valid, 0)\n   46  \n   47      r = (offs + 1).to(tl.float32)\n   48      t_vec = (cssv - 1.0) / r\n   49  \n   50      support = (z_sorted_block > t_vec) & mask\n   51  \n   52      k_int = tl.sum(support.to(tl.int32), 0)\n   53      k_clamped_int = tl.maximum(k_int, 1)\n   54      k = k_clamped_int.to(tl.float32)\n   55  \n   56      s = tl.sum(tl.where(support, z_sorted_block, 0.0), 0)\n   57  \n   58      tau = (s - 1.0) / k\n   59  \n   60      x_block = tl.load(\n   61          ptr_x_data_row + offs,\n   62          mask=mask,\n   63          other=0.0,\n   64          cache_modifier=\".cg\",\n   65      ).to(tl.float32)\n   66  \n   67      y = tl.maximum((x_block - z_max) - tau, 0.0)\n   68  \n   69      tl.store(\n   70          ptr_output_row + offs,\n   71          y.to(ptr_output_row.dtype.element_ty),\n   72          mask=mask,\n   73          cache_modifier=\".cs\",\n   74      )\n   75  \n   76  \n   77  @triton.jit\n   78  def _sparsemax_backward_kernel(\n   79      o_ptr, go_ptr, gi_ptr, stride, n_cols, BLOCK_SIZE: tl.constexpr, num_warps: tl.constexpr\n   80  ):\n   81      row = tl.program_id(0).to(tl.int64)\n   82      o_row = o_ptr + row * stride\n   83      go_row = go_ptr + row * stride\n   84      gi_row = gi_ptr + row * stride\n   85  \n   86      offs = tl.arange(0, BLOCK_SIZE)\n   87  \n   88      supp_cnt = tl.zeros((), tl.float32)\n   89      go_sum = tl.zeros((), tl.float32)\n   90  \n   91      for i in tl.range(0, tl.cdiv(n_cols, BLOCK_SIZE)):\n   92          offs_iter = i * BLOCK_SIZE + offs\n   93          mask_iter = offs_iter < n_cols\n   94          o_val = tl.load(o_row + offs_iter, mask=mask_iter, other=0.0, cache_modifier=\".ca\").to(tl.float32)\n   95          go_val = tl.load(go_row + offs_iter, mask=mask_iter, other=0.0).to(tl.float32)\n   96          supp = o_val > 0.0\n   97          go_sum += tl.sum(tl.where(supp, go_val, 0.0))\n   98          supp_cnt += tl.sum(supp.to(tl.float32))\n   99  \n  100      for i in tl.range(0, tl.cdiv(n_cols, BLOCK_SIZE)):\n  101          offs_iter = i * BLOCK_SIZE + offs\n  102          mask_iter = offs_iter < n_cols\n  103          o_val = tl.load(o_row + offs_iter, mask=mask_iter, other=0.0, cache_modifier=\".ca\").to(tl.float32)\n  104          go_val = tl.load(go_row + offs_iter, mask=mask_iter, other=0.0).to(tl.float32)\n  105          supp = o_val > 0.0\n  106          gi_val = tl.where(\n  107              supp,\n  108              go_val - go_sum / tl.maximum(supp_cnt, 1e-6),\n  109              0.0,\n  110          )\n  111          tl.store(gi_row + offs_iter, gi_val.to(gi_row.dtype.element_ty), mask=mask_iter, cache_modifier=\".wb\")\n  112  \n  113  \n  114  def _sparsemax_forward(x: torch.Tensor, dim: int) -> Tuple[torch.Tensor, torch.Tensor]:\n  115      if dim < 0:\n  116          dim += x.dim()\n  117      x_sw = x.transpose(dim, -1).contiguous()\n  118      n_cols = x_sw.size(-1)\n  119      n_rows = x_sw.numel() // n_cols\n  120      x_flat = x_sw.view(n_rows, n_cols)\n  121      x_sorted_flat = torch.sort(x_flat.float(), dim=-1, descending=True).values\n  122  \n  123      BLOCK_SIZE, num_warps = calculate_settings(n_cols)\n  124      out_flat = torch.empty_like(x_flat)\n  125      grid = (n_rows,)\n  126      _sparsemax_forward_kernel[grid](\n  127          x_flat,\n  128          x_flat.stride(0),\n  129          x_sorted_flat,\n  130          x_sorted_flat.stride(0),\n  131          out_flat,\n  132          out_flat.stride(0),\n  133          n_cols,\n  134          BLOCK_SIZE=BLOCK_SIZE,\n  135          num_warps=num_warps,\n  136      )\n  137  \n  138      y = out_flat.view_as(x_sw).transpose(dim, -1)\n  139      return y, out_flat\n  140  \n  141  \n  142  def _sparsemax_backward(\n  143      grad_out: torch.Tensor,\n  144      out_flat: torch.Tensor,\n  145      dim: int,\n  146  ) -> torch.Tensor:\n  147      grad_sw = grad_out.transpose(dim, -1).contiguous()\n  148      n_cols = grad_sw.size(-1)\n  149      n_rows = grad_sw.numel() // n_cols\n  150      go_flat = grad_sw.view(n_rows, n_cols)\n  151  \n  152      BLOCK_SIZE, num_warps = calculate_settings(n_cols)\n  153      dx_flat = torch.empty_like(go_flat)\n  154      grid = (n_rows,)\n  155      _sparsemax_backward_kernel[grid](\n  156          out_flat,\n  157          go_flat,\n  158          dx_flat,\n  159          out_flat.stride(0),\n  160          n_cols,\n  161          BLOCK_SIZE=BLOCK_SIZE,\n  162          num_warps=num_warps,\n  163      )\n  164  \n  165      dx = dx_flat.view_as(grad_sw).transpose(dim, -1)\n  166      return dx\n  167  \n  168  \n  169  class LigerSparsemaxFunction(torch.autograd.Function):\n  170      @staticmethod\n  171      @ensure_contiguous\n  172      def forward(ctx, x: torch.Tensor, dim: int):\n  173          y, out_flat = _sparsemax_forward(x, dim)\n  174          ctx.save_for_backward(out_flat)\n  175          ctx.dim = dim\n  176          return y\n  177  \n  178      @staticmethod\n  179      @ensure_contiguous\n  180      def backward(ctx, grad_out: torch.Tensor):\n  181          (out_flat,) = ctx.saved_tensors\n  182          dx = _sparsemax_backward(grad_out, out_flat, ctx.dim)\n  183          return dx, None",
+   "t": 1.35
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "task/reference.py"
+   },
+   "result": "task/reference.py (lines 1-50 of 50)\n    1  \"\"\"Plain-PyTorch reference for the sparsemax op described in task.md.\n    2  \n    3  Same signature and output structure as entry.kernel(). Differentiable with respect to `input` through ordinary\n    4  autograd. All arithmetic runs in the dtype of `input`, so a float64 `input` gives a float64 result and float64\n    5  gradients.\n    6  \"\"\"\n    7  \n    8  import torch\n    9  \n   10  \n   11  def _threshold(z, d):\n   12      \"\"\"tau(z) along dim d for an already shifted z (see task.md).\"\"\"\n   13      n = z.shape[d]\n   14      z_sorted = torch.sort(z, dim=d, descending=True).values\n   15      shape = [1] * z.dim()\n   16      shape[d] = n\n   17      r = torch.arange(1, n + 1, dtype=z.dtype, device=z.device).view(shape)  # 1, 2, ..., n\n   18      in_support = (1 + r * z_sorted) > z_sorted.cumsum(dim=d)  # sorted positions 1..k(z) (a prefix)\n   19      k = in_support.sum(dim=d, keepdim=True)\n   20      return (torch.where(in_support, z_sorted, torch.zeros_like(z_sorted)).sum(dim=d, keepdim=True) - 1) / k\n   21  \n   22  \n   23  def _check_domain(input, d):\n   24      \"\"\"task.md, Scope: no entry may lie within float32 rounding of the threshold without being exactly on it.\n   25      Checked in float64 whatever the dtype of the call.\"\"\"\n   26      x = input.detach().to(torch.float64)\n   27      z = x - x.amax(dim=d, keepdim=True)\n   28      gap = (z - _threshold(z, d)).abs()\n   29      width = torch.clamp(-z.amin(dim=d, keepdim=True), min=1.0)  # max(1, z_(1) - z_(n))\n   30      if bool(((gap > 0) & (gap <= 2.0 ** -22 * width)).any()):\n   31          raise ValueError(\"input outside the documented domain: an entry lies within float32 rounding of the \"\n   32                           \"threshold tau (task.md, Scope)\")\n   33  \n   34  \n   35  def reference(input, dim=-1):\n   36      if input.dim() == 0:\n   37          raise ValueError(\"input must have at least one dimension\")\n   38      d = dim if dim >= 0 else dim + input.dim()\n   39      if not 0 <= d < input.dim():\n   40          raise ValueError(f\"dim {dim} out of range for a {input.dim()}-D input\")\n   41      _check_domain(input, d)\n   42  \n   43      # z = x - max(x) along `dim`: a per-slice constant shift, which leaves the result unchanged (no gradient flows\n   44      # through it)\n   45      z = input - input.amax(dim=d, keepdim=True).detach()\n   46  \n   47      tau = _threshold(z, d)\n   48  \n   49      # relu: an entry with z_i == tau exactly (output 0) is outside the support, also for the gradient\n   50      return torch.relu(z - tau)",
+   "t": 1.35
+  },
+  {
+   "type": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "toolu_01Qsq5gUNBMb9WTtCMut5A1H",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"liger/src/liger_kernel/ops/utils.py\", \"start_line\": 1, \"end_line\": 90}"
+     }
+    },
+    {
+     "id": "toolu_014f16rEsZkYJhbrywJdmxh7",
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "arguments": "{\"path\": \"oracle\"}"
+     }
+    }
+   ],
+   "llm": {
+    "t_start": 1796778026.417323,
+    "seconds": 9.462,
+    "model_requested": "anthropic/claude-sonnet-5.5",
+    "model_served": "anthropic/claude-sonnet-5.5",
+    "provider": "Anthropic",
+    "generation_id": "gen-1796778026-hvlrtXBoYNkIGLJREU8f",
+    "finish_reason": "tool_calls",
+    "prompt_tokens": 7942,
+    "completion_tokens": 1130,
+    "cached_tokens": 7940,
+    "cache_write_tokens": 0,
+    "reasoning_tokens": 972,
+    "cost_usd": 0.012098,
+    "n_tool_calls": 2,
+    "error": null
+   },
+   "t": 10.81
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "liger/src/liger_kernel/ops/utils.py",
+    "start_line": 1,
+    "end_line": 90
+   },
+   "result": "liger/src/liger_kernel/ops/utils.py (lines 1-90 of 180)\n    1  \"\"\"\n    2  This file incorporates code from Unsloth licensed under the Apache License, Version 2.0.\n    3  See the original Unsloth repository at https://github.com/unslothai/unsloth.\n    4  \n    5  The following line\n    6  https://github.com/linkedin/Liger-Kernel/blob/7382a8761f9af679482b968f9348013d933947c7/src/liger_kernel/ops/utils.py#L23\n    7  is based on code from Unsloth, located at:\n    8  https://github.com/unslothai/unsloth/blob/fd753fed99ed5f10ef8a9b7139588d9de9ddecfb/unsloth/kernels/utils.py#L43\n    9  \n   10  Modifications made by Yanning Chen, 2024.\n   11  \"\"\"\n   12  \n   13  import functools\n   14  import importlib\n   15  import operator\n   16  \n   17  from contextlib import contextmanager\n   18  from typing import Callable\n   19  \n   20  import torch\n   21  import triton\n   22  import triton.language as tl\n   23  \n   24  from packaging.version import Version\n   25  \n   26  from liger_kernel.utils import infer_device\n   27  \n   28  \n   29  def is_hip() -> bool:\n   30      return torch.version.hip is not None\n   31  \n   32  \n   33  def _is_compiling() -> bool:\n   34      is_compiling = getattr(getattr(torch, \"compiler\", None), \"is_compiling\", None)\n   35      return bool(is_compiling is not None and is_compiling())\n   36  \n   37  \n   38  @contextmanager\n   39  def device_context(device):\n   40      # Only guard eager launches. Tracing ``torch.<backend>.device`` inside an\n   41      # autograd.Function makes Dynamo emit the device-restore node outside the\n   42      # function's subgraph, which fails graph linting under torch.compile\n   43      # (\"'_cuda_exchange_device' ... does not belong to this Graph\").\n   44      if _is_compiling():\n   45          yield\n   46          return\n   47      device = torch.device(device)\n   48      backend = getattr(torch, device.type, None)\n   49      if backend is not None and hasattr(backend, \"device\"):\n   50          with backend.device(device):\n   51              yield\n   52      else:\n   53          yield\n   54  \n   55  \n   56  def ensure_contiguous(fn):\n   57      @functools.wraps(fn)\n   58      def wrapper(ctx, *args, **kwargs):\n   59          def maybe_to_contiguous(x):\n   60              return x.contiguous() if isinstance(x, torch.Tensor) else x\n   61  \n   62          args = [maybe_to_contiguous(arg) for arg in args]\n   63          kwargs = {k: maybe_to_contiguous(v) for k, v in kwargs.items()}\n   64          return fn(ctx, *args, **kwargs)\n   65  \n   66      return wrapper\n   67  \n   68  \n   69  def calculate_settings(n):\n   70      # reference: https://github.com/unslothai/unsloth/blob/fd753fed99ed5f10ef8a9b7139588d9de9ddecfb/unsloth/kernels/utils.py#L43\n   71  \n   72      MAX_FUSED_SIZE = 65536\n   73      BLOCK_SIZE = triton.next_power_of_2(n)\n   74      if BLOCK_SIZE > MAX_FUSED_SIZE:\n   75          raise RuntimeError(\n   76              f\"Cannot launch Triton kernel since n = {n} exceeds the recommended Triton blocksize = {MAX_FUSED_SIZE}.\"\n   77          )\n   78  \n   79      num_warps = 4\n   80      if BLOCK_SIZE >= 32768:\n   81          num_warps = 32 if not is_hip() else 16\n   82      elif BLOCK_SIZE >= 8192:\n   83          num_warps = 16\n   84      elif BLOCK_SIZE >= 2048:\n   85          num_warps = 8\n   86      return BLOCK_SIZE, num_warps\n   87  \n   88  \n   89  def compare_version(package: str, operator: Callable, target: str):\n   90      try:",
+   "t": 10.81
+  },
+  {
+   "type": "tool",
+   "name": "list_files",
+   "arguments": {
+    "path": "oracle"
+   },
+   "result": "__init__.py  (1469 B)\ncompare.py  (8017 B)\nconformance.py  (7732 B)\ninputs.py  (10741 B)\nkernels.py  (1667 B)\nkernels_ext/\nproperties.py  (10055 B)\nreplay.py  (2393 B)\nspaces.py  (11004 B)\nsymbolic.py  (39902 B)\ntolerances.py  (4687 B)\nz3tools.py  (2191 B)",
+   "t": 10.81
+  },
+  {
+   "type": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "toolu_015442DoU2i1b52RsmWg5JE8",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"oracle/kernels.py\"}"
+     }
+    },
+    {
+     "id": "toolu_013RwbNahpDD32V4dq1pJzQf",
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "arguments": "{\"path\": \"oracle/kernels_ext\"}"
+     }
+    },
+    {
+     "id": "toolu_01967awhRy1aEpFJWSh394w8",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"oracle/tolerances.py\"}"
+     }
+    }
+   ],
+   "llm": {
+    "t_start": 1796778035.8803358,
+    "seconds": 46.449,
+    "model_requested": "anthropic/claude-sonnet-5.5",
+    "model_served": "anthropic/claude-sonnet-5.5",
+    "provider": "Anthropic",
+    "generation_id": "gen-1796778035-X36LCbjcfg4jXZUZ5Hlf",
+    "finish_reason": "tool_calls",
+    "prompt_tokens": 9758,
+    "completion_tokens": 5818,
+    "cached_tokens": 7940,
+    "cache_write_tokens": 1816,
+    "reasoning_tokens": 5656,
+    "cost_usd": 0.063518,
+    "n_tool_calls": 3,
+    "error": null
+   },
+   "t": 57.26
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "oracle/kernels.py"
+   },
+   "result": "oracle/kernels.py (lines 1-48 of 48)\n    1  \"\"\"Load a task's kernel entry point and plain-PyTorch reference.\n    2  \n    3  A task directory holds task.md, entry.py (def kernel) and reference.py (def reference). Inside an agent sandbox it is\n    4  <sandbox>/task; on the harness side it is benchmark/kernels/<kernel>. The kernel name (tvd, flce, fljsd, ce) selects\n    5  the argument metadata and input domain in oracle.spaces.\n    6  \"\"\"\n    7  \n    8  from __future__ import annotations\n    9  \n   10  import importlib.util\n   11  import os\n   12  import sys\n   13  from pathlib import Path\n   14  \n   15  \n   16  def task_dir() -> Path:\n   17      env = os.environ.get(\"KV_TASK_DIR\")\n   18      if env:\n   19          return Path(env)\n   20      here = Path.cwd()\n   21      for cand in (here / \"task\", here.parent / \"task\"):\n   22          if (cand / \"entry.py\").exists():\n   23              return cand\n   24      raise FileNotFoundError(\"no task directory: set KV_TASK_DIR or run from the sandbox\")\n   25  \n   26  \n   27  def kernel_name() -> str:\n   28      name = os.environ.get(\"KV_KERNEL\")\n   29      if name:\n   30          return name\n   31      return task_dir().joinpath(\"kernel_name.txt\").read_text().strip()\n   32  \n   33  \n   34  def _load(path: Path, mod: str):\n   35      sys.dont_write_bytecode = True\n   36      spec = importlib.util.spec_from_file_location(mod, path)\n   37      m = importlib.util.module_from_spec(spec)\n   38      spec.loader.exec_module(m)\n   39      return m\n   40  \n   41  \n   42  def load_task(directory: str | os.PathLike | None = None, entry: str = \"entry.py:kernel\"):\n   43      \"\"\"Return (kernel_fn, reference_fn). entry may be 'file.py:function' relative to the task dir.\"\"\"\n   44      d = Path(directory) if directory else task_dir()\n   45      fname, _, fn = entry.partition(\":\")\n   46      kernel_fn = getattr(_load(d / fname, \"kv_task_entry\"), fn or \"kernel\")\n   47      reference_fn = _load(d / \"reference.py\", \"kv_task_reference\").reference\n   48      return kernel_fn, reference_fn",
+   "t": 57.26
+  },
+  {
+   "type": "tool",
+   "name": "list_files",
+   "arguments": {
+    "path": "oracle/kernels_ext"
+   },
+   "result": "__init__.py  (117 B)\ngroup_norm.py  (3712 B)\njsd.py  (2222 B)\nkl_div.py  (2351 B)\nlayer_norm.py  (2908 B)\npoly_norm.py  (3903 B)\nrms_norm.py  (3078 B)\nrope.py  (4596 B)\nsparsemax.py  (2528 B)\ntiled_mlp.py  (3096 B)",
+   "t": 57.26
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "oracle/tolerances.py"
+   },
+   "result": "oracle/tolerances.py (lines 1-87 of 87)\n    1  \"\"\"Tolerance rule used by every comparison in the oracle (grad_compare, properties, conformance, replay).\n    2  \n    3  THE RULE. A kernel result T (an output or an input gradient, in the kernel's native dtype d) is compared with the\n    4  float64 reference R evaluated on exactly the same input values. It passes iff\n    5  \n    6      max|T - R|  <=  c_out * u(d) * max|R|                  (1) rounding of the stored result to dtype d\n    7                    + c_acc * u32 * log2(2n) * max|R|        (2) float32 accumulation over reductions of length n\n    8                    + K * max|R32 - R|                       (3) data-dependent floor: the error of the same\n    9                                                                 reference evaluated in float32\n   10                    + c_out * eta(d) * sqrt(n)               (4) underflow: eta(d) = smallest positive subnormal of d\n   11  \n   12    * u(d) is the unit roundoff of d: float32 2^-24, bfloat16 2^-8, float16 2^-11 (float64: 2^-53).\n   13    * n is the reduction size, bounded by the largest dimension of any tensor argument (every reduction in these\n   14      ops runs along one tensor dimension).\n   15    * R32 is the reference evaluated with every floating input cast to float32. Term (3) scales automatically\n   16      with conditioning and with reduction size. When R is tiny only because O(1) terms cancel, R32 carries an\n   17      absolute error of order u32 times those terms, so the comparison gets a meaningful absolute floor.\n   18      When R is exactly 0 and R32 is exactly 0 (e.g. a gradient that is identically zero), the rule allows no error.\n   19    * Term (4) is the absolute part of the IEEE rounding model |fl(x) - x| <= u|x| + eta/2, accumulated over up to n\n   20      terms. It matters only for float16, whose results near 1e-5 are subnormal (eta = 2^-24); for bfloat16 and\n   21      float32 eta is below 1e-38, so the term is negligible. It was added after calibration found float16 false alarms\n   22      on a fixed commit (see PREREGISTRATION.md, Deviations).\n   23    * Identically-zero outputs: when an *output* (not a gradient) is exactly 0 in both the float64 and the float32\n   24      reference (e.g. a single-class loss), relative error is undefined and term (3) is 0 by algebraic luck. Only\n   25      then, the allowed error is c_acc * u32 * log2(2n) * max(1, max|input|): float32 accumulation over operands of the\n   26      inputs' magnitude. Gradients never get this floor, so an exactly-zero gradient must still be exactly zero (e.g.\n   27      at ties). Added after the preliminary random run hit it (PREREGISTRATION.md, Deviations).\n   28    * Constants: c_out = 4, c_acc = 4, K = 8. They were frozen in PREREGISTRATION.md after calibration on the fixed\n   29      commits only.\n   30  \n   31  What this encodes is the mixed-precision contract of training kernels: low-precision inputs are exact values;\n   32  arithmetic runs in float32; low-precision rounding is allowed only when a result is stored in a low-precision\n   33  tensor (term 1). A kernel that rounds an intermediate (for example, logits) to the input dtype is outside this\n   34  contract. Its error then exceeds terms (1)-(3) once the rounding is amplified by the computation.\n   35  \n   36  Errors are measured with the max norm over the whole tensor, normalized by max|R|, not elementwise. One badly\n   37  wrong element anywhere fails the comparison, and correctly-rounded tiny elements do not.\n   38  \"\"\"\n   39  \n   40  from __future__ import annotations\n   41  \n   42  import math\n   43  \n   44  import torch\n   45  \n   46  C_OUT = 4.0\n   47  C_ACC = 4.0\n   48  K_FLOOR = 8.0\n   49  \n   50  UNIT_ROUNDOFF = {\n   51      torch.float64: 2.0**-53,\n   52      torch.float32: 2.0**-24,\n   53      torch.bfloat16: 2.0**-8,\n   54      torch.float16: 2.0**-11,\n   55  }\n   56  U32 = UNIT_ROUNDOFF[torch.float32]\n   57  \n   58  SMALLEST_SUBNORMAL = {\n   59      torch.float64: 2.0**-1074,\n   60      torch.float32: 2.0**-149,\n   61      torch.bfloat16: 2.0**-133,\n   62      torch.float16: 2.0**-24,\n   63  }\n   64  \n   65  \n   66  def unit_roundoff(dtype: torch.dtype) -> float:\n   67      return UNIT_ROUNDOFF.get(dtype, U32)\n   68  \n   69  \n   70  def allowed_error(dtype: torch.dtype, n: int, ref_max: float, err32: float) -> float:\n   71      \"\"\"Right-hand side of the rule for one compared tensor.\"\"\"\n   72      n = max(int(n), 1)\n   73      return (C_OUT * unit_roundoff(dtype) * ref_max\n   74              + C_ACC * U32 * math.log2(2 * n) * ref_max\n   75              + K_FLOOR * err32\n   76              + C_OUT * SMALLEST_SUBNORMAL.get(dtype, 0.0) * math.sqrt(n))\n   77  \n   78  \n   79  def zero_output_floor(n: int, input_scale: float) -> float:\n   80      \"\"\"Allowed error for an output whose float64 and float32 references are both identically zero.\"\"\"\n   81      return C_ACC * U32 * math.log2(2 * max(int(n), 1)) * max(1.0, float(input_scale))\n   82  \n   83  \n   84  def describe() -> dict:\n   85      return {\"rule\": \"max|T-R| <= c_out*u(d)*max|R| + c_acc*u32*log2(2n)*max|R| + K*max|R32-R| + c_out*eta(d)*sqrt(n)\",\n   86              \"c_out\": C_OUT, \"c_acc\": C_ACC, \"K\": K_FLOOR,\n   87              \"unit_roundoff\": {str(k).replace(\"torch.\", \"\"): v for k, v in UNIT_ROUNDOFF.items()}}",
+   "t": 57.26
+  },
+  {
+   "type": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "toolu_01G5BPtBCztQpQ9tTtXrPUWu",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"task/entry.py\"}"
+     }
+    },
+    {
+     "id": "toolu_017Jn5EQpHYWdsEdc5jBxQ5o",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"oracle/kernels_ext/sparsemax.py\"}"
+     }
+    },
+    {
+     "id": "toolu_01PxPiCxANwUnpj2Zr5f1Yw3",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"liger/src/liger_kernel/transformers/sparsemax.py\"}"
+     }
+    }
+   ],
+   "llm": {
+    "t_start": 1796778082.3310158,
+    "seconds": 23.778,
+    "model_requested": "anthropic/claude-sonnet-5.5",
+    "model_served": "anthropic/claude-sonnet-5.5",
+    "provider": "Anthropic",
+    "generation_id": "gen-1796778082-rRg6iRbL3M9kXZj3saYn",
+    "finish_reason": "tool_calls",
+    "prompt_tokens": 13187,
+    "completion_tokens": 2850,
+    "cached_tokens": 9756,
+    "cache_write_tokens": 3429,
+    "reasoning_tokens": 2670,
+    "cost_usd": 0.0380521,
+    "n_tool_calls": 3,
+    "error": null
+   },
+   "t": 81.04
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "task/entry.py"
+   },
+   "result": "task/entry.py (lines 1-7 of 7)\n    1  \"\"\"Entry point under test. Same signature and outputs as reference.reference().\"\"\"\n    2  \n    3  \n    4  def kernel(input, dim=-1):\n    5      from liger_kernel.transformers.functional import liger_sparsemax\n    6  \n    7      return liger_sparsemax(input, dim=dim)",
+   "t": 81.04
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "oracle/kernels_ext/sparsemax.py"
+   },
+   "result": "oracle/kernels_ext/sparsemax.py (lines 1-63 of 63)\n    1  \"\"\"Kernel `sparsemax` (benchmark/kernels/sparsemax): argument metadata, scope layouts and sampler over task.md's domain.\"\"\"\n    2  \n    3  from __future__ import annotations\n    4  \n    5  import torch\n    6  \n    7  from ..spaces import _layout, _logu, _logu_int, _upstream\n    8  \n    9  NAME = \"sparsemax\"\n   10  \n   11  ARGS = {\"input\": dict(differentiable=True, matrix=True)}\n   12  \n   13  # the Function makes its inputs contiguous, so every layout is in scope\n   14  SCOPE_LAYOUTS = [\"contiguous\", \"transposed\", \"col_strided:2\", \"row_strided:2\", \"offset:3\"]\n   15  \n   16  \n   17  def _nd_layout(rng):\n   18      \"\"\"Layouts valid for a tensor of any rank (transposed needs 2-D).\"\"\"\n   19      opts = [o for o in SCOPE_LAYOUTS if o != \"transposed\"]\n   20      return rng.choices(opts, [6 if o == \"contiguous\" else 1 for o in opts])[0]\n   21  \n   22  \n   23  def sample(rng, seed):\n   24      nd = rng.choice([1, 2, 2, 2, 3])\n   25      n = _logu_int(rng, 1, 4096)  # size along `dim`\n   26      if nd == 1:\n   27          other = []\n   28      elif nd == 2:\n   29          other = [_logu_int(rng, 1, 64)]\n   30      else:\n   31          other = [_logu_int(rng, 1, 8), _logu_int(rng, 1, 8)]\n   32      pos = rng.randrange(nd)\n   33      shape = other[:pos] + [n] + other[pos:]\n   34      dim = pos if rng.random() < 0.5 else pos - nd\n   35      dt = rng.choice([\"float32\", \"bfloat16\", \"float16\"])\n   36      t = {\"input\": {\"shape\": shape, \"dtype\": dt, \"init\": {\"kind\": \"randn\", \"std\": round(_logu(rng, 0.5, 40.0), 3)},\n   37                     \"layout\": _layout(rng, NAME) if nd == 2 else _nd_layout(rng)}}\n   38      up = _upstream(rng, False)\n   39      if dt != \"float32\":\n   40          # task.md scope: a bfloat16/float16 output takes upstream values that its dtype represents exactly: standard\n   41          # normal values rounded to that dtype.\n   42          numel = 1\n   43          for s in shape:\n   44              numel *= s\n   45          vals = torch.tensor([rng.gauss(0.0, 1.0) for _ in range(numel)], dtype=torch.float64)\n   46          up = {\"kind\": \"values\", \"values\": vals.to(getattr(torch, dt)).double().tolist(), \"layout\": up[\"layout\"]}\n   47      return {\"tensors\": t, \"kwargs\": {\"dim\": dim}, \"upstream\": up, \"seed\": seed}\n   48  \n   49  \n   50  def example_spec():\n   51      return {\"tensors\": {\"input\": {\"shape\": [4, 16], \"dtype\": \"float32\", \"init\": {\"kind\": \"randn\"}}},\n   52              \"kwargs\": {\"dim\": -1}, \"upstream\": {\"kind\": \"randn\", \"std\": 1.0}, \"seed\": 0}\n   53  \n   54  \n   55  def _t(shape, dtype=\"float32\"):\n   56      return {\"shape\": shape, \"dtype\": dtype}\n   57  \n   58  \n   59  def default_cases():\n   60      return [{\"tensors\": {\"input\": _t([2, 3])}, \"kwargs\": {\"dim\": -1}},\n   61              {\"tensors\": {\"input\": _t([3, 2])}, \"kwargs\": {\"dim\": 0}},\n   62              {\"tensors\": {\"input\": _t([4])}, \"kwargs\": {\"dim\": -1}},\n   63              {\"tensors\": {\"input\": _t([1, 2, 3])}, \"kwargs\": {\"dim\": 1}}]",
+   "t": 81.04
+  },
+  {
+   "type": "tool",
+   "name": "read_file",
+   "arguments": {
+    "path": "liger/src/liger_kernel/transformers/sparsemax.py"
+   },
+   "result": "liger/src/liger_kernel/transformers/sparsemax.py (lines 1-16 of 16)\n    1  import torch\n    2  import torch.nn as nn\n    3  \n    4  from liger_kernel.ops import LigerSparsemaxFunction\n    5  \n    6  \n    7  class LigerSparsemax(nn.Module):\n    8      def __init__(self, dim: int = -1):\n    9          super().__init__()\n   10          self.dim = dim\n   11  \n   12      def forward(self, x: torch.Tensor) -> torch.Tensor:\n   13          return LigerSparsemaxFunction.apply(x, self.dim)\n   14  \n   15      def extra_repr(self) -> str:\n   16          return f\"dim={self.dim}\"",
+   "t": 81.04
+  },
+  {
+   "type": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "toolu_015kXu57x2YyTfw2JBVsyBod",
+     "type": "function",
+     "function": {
+      "name": "submit_verdict",
+      "arguments": "{\"verdict\": \"no_bug\", \"evidence\": \"I read liger/src/liger_kernel/ops/sparsemax.py in full, along with task/reference.py, calculate_settings and the oracle tolerance rule. I found no defect. I could not run anything, so this rests on reading the code.\\n\\n- **Forward:** The kernel sorts in float32, shifts by the row max and takes the cumulative sum. The support test `z > (cssv-1)/r` is the same as `1 + r*z > cssv`. k is the count of true entries, which is a prefix. tau = (sum of the support - 1)/k, and the output is max(x - max - tau, 0). Exact ties (z = tau) give 0, which matches the reference.\\n- **Padding:** Padded lanes get -inf in the sorted row, are masked out of the support, and use a zero in the cumsum. n = 1 works (BLOCK_SIZE 1).\\n- **Layout and dim:** The kernel transposes `dim` to the last axis, makes it contiguous, and un-transposes the output. Backward does the same with the same (possibly negative) dim, so `out_flat`, the gradient and the result line up for every dim and layout.\\n- **Backward:** The support is `out > 0`, using the stored output. In float16 the smallest nonzero output the domain allows is about 2^-22 (about 2.4e-7), and the smallest float16 subnormal is about 6e-8, so such an entry does not underflow to 0. The gradient is g - sum(g over S)/|S| on S and 0 elsewhere, with float32 accumulation. The `maximum(cnt, 1e-6)` guard never changes a result, because |S| >= 1.\\n- **Side effects:** The kernel does not modify the input.\\n- **Precision:** The float32 cumsum error is below the 2^-22 exclusion band around the threshold, so the support decision agrees with the float64 oracle for all in-scope inputs.\", \"proof_status\": \"none\"}"
+     }
+    }
+   ],
+   "llm": {
+    "t_start": 1796778106.109717,
+    "seconds": 31.852,
+    "model_requested": "anthropic/claude-sonnet-5.5",
+    "model_served": "anthropic/claude-sonnet-5.5",
+    "provider": "Anthropic",
+    "generation_id": "gen-1796778107-LGmRXgfOT3KAA0URvNVQ",
+    "finish_reason": "tool_calls",
+    "prompt_tokens": 15215,
+    "completion_tokens": 3731,
+    "cached_tokens": 13185,
+    "cache_write_tokens": 2028,
+    "reasoning_tokens": 3008,
+    "cost_usd": 0.0437025,
+    "n_tool_calls": 1,
+    "error": null
+   },
+   "t": 112.89
+  },
+  {
+   "type": "tool",
+   "name": "submit_verdict",
+   "arguments": {
+    "verdict": "no_bug",
+    "evidence": "I read liger/src/liger_kernel/ops/sparsemax.py in full, along with task/reference.py, calculate_settings and the oracle tolerance rule. I found no defect. I could not run anything, so this rests on reading the code.\n\n- **Forward:** The kernel sorts in float32, shifts by the row max and takes the cumulative sum. The support test `z > (cssv-1)/r` is the same as `1 + r*z > cssv`. k is the count of true entries, which is a prefix. tau = (sum of the support - 1)/k, and the output is max(x - max - tau, 0). Exact ties (z = tau) give 0, which matches the reference.\n- **Padding:** Padded lanes get -inf in the sorted row, are masked out of the support, and use a zero in the cumsum. n = 1 works (BLOCK_SIZE 1).\n- **Layout and dim:** The kernel transposes `dim` to the last axis, makes it contiguous, and un-transposes the output. Backward does the same with the same (possibly negative) dim, so `out_flat`, the gradient and the result line up for every dim and layout.\n- **Backward:** The support is `out > 0`, using the stored output. In float16 the smallest nonzero output the domain allows is about 2^-22 (about 2.4e-7), and the smallest float16 subnormal is about 6e-8, so such an entry does not underflow to 0. The gradient is g - sum(g over S)/|S| on S and 0 elsewhere, with float32 accumulation. The `maximum(cnt, 1e-6)` guard never changes a result, because |S| >= 1.\n- **Side effects:** The kernel does not modify the input.\n- **Precision:** The float32 cumsum error is below the 2^-22 exclusion band around the threshold, so the support decision agrees with the float64 oracle for all in-scope inputs.",
+    "proof_status": "none"
+   },
+   "result": "{\"ok\": true}",
+   "t": 112.89
+  }
+ ],
+ "record": {
+  "run_id": "2cdafac99216",
+  "run_tag": "expansion",
+  "instance_id": "sparsemax@8d4fba6d",
+  "kernel": "sparsemax",
+  "commit": "8d4fba6d528798625e7971774e920da0550f7c14",
+  "condition": "static",
+  "verdict": {
+   "verdict": "no_bug",
+   "evidence": "I read liger/src/liger_kernel/ops/sparsemax.py in full, along with task/reference.py, calculate_settings and the oracle tolerance rule. I found no defect. I could not run anything, so this rests on reading the code.\n\n- **Forward:** The kernel sorts in float32, shifts by the row max and takes the cumulative sum. The support test `z > (cssv-1)/r` is the same as `1 + r*z > cssv`. k is the count of true entries, which is a prefix. tau = (sum of the support - 1)/k, and the output is max(x - max - tau, 0). Exact ties (z = tau) give 0, which matches the reference.\n- **Padding:** Padded lanes get -inf in the sorted row, are masked out of the support, and use a zero in the cumsum. n = 1 works (BLOCK_SIZE 1).\n- **Layout and dim:** The kernel transposes `dim` to the last axis, makes it contiguous, and un-transposes the output. Backward does the same with the same (possibly negative) dim, so `out_flat`, the gradient and the result line up for every dim and layout.\n- **Backward:** The support is `out > 0`, using the stored output. In float16 the smallest nonzero output the domain allows is about 2^-22 (about 2.4e-7), and the smallest float16 subnormal is about 6e-8, so such an entry does not underflow to 0. The gradient is g - sum(g over S)/|S| on S and 0 elsewhere, with float32 accumulation. The `maximum(cnt, 1e-6)` guard never changes a result, because |S| >= 1.\n- **Side effects:** The kernel does not modify the input.\n- **Precision:** The float32 cumsum error is below the 2^-22 exclusion band around the threshold, so the support decision agrees with the float64 oracle for all in-scope inputs.",
+   "proof_status": "none"
+  },
+  "stop_reason": null,
+  "tool_calls": 11,
+  "protocol_gate_fired": false,
+  "tool_counts": {
+   "list_files": 2,
+   "read_file": 8,
+   "submit_verdict": 1
+  },
+  "wall_seconds": 112.89,
+  "gpu_seconds": 0,
+  "z3_seconds": 0,
+  "exec_seconds": 0.0,
+  "backend": "interpreter",
+  "usage": {
+   "llm_calls": 5,
+   "prompt_tokens": 49550,
+   "completion_tokens": 13646,
+   "cached_tokens": 42265,
+   "cache_write_tokens": 7273,
+   "reasoning_tokens": 12306,
+   "cost_usd": 0.158893,
+   "llm_seconds": 112.886,
+   "providers": [
+    "Anthropic"
+   ],
+   "models_served": [
+    "anthropic/claude-sonnet-5.5"
+   ]
+  }
+ }
+}

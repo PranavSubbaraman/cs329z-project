@@ -8,6 +8,8 @@ Configuration (environment variables, or a git-ignored .env at the repo root):
   KV_MODEL              model id            (default: anthropic/claude-sonnet-5.5)
   KV_PROVIDER           provider slug(s), comma-separated, tried in order with no fallback (default: anthropic)
   KV_MAX_TOKENS         max completion tokens per call (default: 8192)
+  KV_PROMPT_CACHE       1 (default) adds Anthropic prompt-cache breakpoints (system prompt + latest message); 0 disables.
+                        Caching changes cost and latency only, not what the model sees.
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ class Usage:
             "prompt_tokens": sum(r.prompt_tokens for r in c),
             "completion_tokens": sum(r.completion_tokens for r in c),
             "cached_tokens": sum(r.cached_tokens for r in c),
+            "cache_write_tokens": sum(r.cache_write_tokens for r in c),
             "reasoning_tokens": sum(r.reasoning_tokens for r in c),
             "cost_usd": round(sum(r.cost_usd for r in c), 6),
             "llm_seconds": round(sum(r.seconds for r in c), 3),
@@ -104,6 +107,8 @@ class OpenRouterClient:
         return {"order": self.provider_order, "allow_fallbacks": False, "require_parameters": True}
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None, tool_choice=None) -> tuple[dict, CallRecord]:
+        if os.environ.get("KV_PROMPT_CACHE", "1") != "0":
+            messages = with_cache_breakpoints(messages)
         body = {"provider": self.provider_prefs()}
         if self.reasoning is not None:
             body["reasoning"] = self.reasoning
@@ -155,6 +160,27 @@ class OpenRouterClient:
             time.sleep(delay)
         self.last_generation_error = last_err
         return None
+
+
+def with_cache_breakpoints(messages: list[dict]) -> list[dict]:
+    """Anthropic prompt caching through OpenRouter: cache_control on the system prompt (caches tools + system) and on
+    the latest user/tool message (a rolling breakpoint; the provider finds the previous call's cached prefix by
+    lookback). Content is unchanged, only wrapped in a text part."""
+    out = [dict(m) for m in messages]
+
+    def mark(m):
+        c = m.get("content")
+        if isinstance(c, str) and c:
+            m["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
+            return True
+        return False
+
+    if out and out[0].get("role") == "system":
+        mark(out[0])
+    for m in reversed(out[1:]):
+        if m.get("role") in ("user", "tool") and mark(m):
+            break
+    return out
 
 
 def _ssl_context() -> ssl.SSLContext:

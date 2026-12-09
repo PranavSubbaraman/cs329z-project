@@ -1,8 +1,36 @@
 # Finding silent gradient bugs in Triton training kernels
 
-CS 329Z project. An LLM agent reads a fused Triton kernel's source (from [Liger-Kernel](https://github.com/linkedin/Liger-Kernel)), guesses which input condition could break its hand-written backward pass, builds inputs that trigger it, and checks the gradients against a float64 PyTorch reference. It can also use Z3 to search for counterexamples or prove equivalence. Bug claims count only if the harness can replay them.
+CS 329Z project. An LLM agent reads a fused Triton kernel's source (from [Liger-Kernel](https://github.com/linkedin/Liger-Kernel)), guesses which input condition could break its hand-written backward pass, builds inputs that trigger it, and checks the gradients against a float64 PyTorch reference. Bug claims count only if the harness can replay them.
 
-The benchmark is 5 real Liger-Kernel bugs (logic, index arithmetic, gradient formula, precision, side effect), as 9 buggy/fixed instances. The agent is compared against Liger's own tests, random differential testing, and a static LLM review that can read the code but not run it.
+The agent can also use Z3 through `equivalence_check` (`oracle/symbolic.py`). It writes one model source with a `kernel_model` (the gradient as the kernel computes it) and a `reference_model` (the derivative of the math), and the tool runs that source two ways:
+- **Numerically:** each model is conformance-checked against what it describes, either the real kernel or the reference's float64 autograd.
+- **Symbolically:** Z3 checks whether the two models can ever differ.
+
+A SAT witness becomes an input spec and is replayed on the kernel automatically. UNSAT, with both conformance checks passing, is a bounded proof.
+
+The original benchmark is 5 real Liger-Kernel bugs (logic, index arithmetic, gradient formula, precision, side effect), as 9 buggy/fixed instances, plus 11 mechanically generated mutants. The mutants control for contamination, since they cannot have been memorized. An expansion set (PREREGISTRATION.md deviation 11) adds 11 more real bugs on 10 kernels (22 instances; precision, overflow, underflow, dtype handling, index arithmetic, gradient flow) and 16 more mutants, reported separately and pooled only in addition. The agent is compared against an ablation without Z3, a static LLM review that can read the code but not run it, budget-matched random differential testing, and Liger's own tests.
+
+**Final results** (CPU interpreter, 3 runs per condition; `results/final/tables.md`):
+
+| Method | Real bugs detected | Real bugs localized | Mutants detected | False alarms | Bounded proofs on correct commits |
+|---|---|---|---|---|---|
+| Full agent (Z3) | 12/12 | 6/12 | 30/33 | 0 | 6/6 (0 false) |
+| Agent without Z3 | 10/12 | 4/12 | 31/33 | 0 | – |
+| Static LLM review | 11/12 | 5/12 | 28/33 | 0 | – |
+| Random testing (budget-matched) | 9/12 | – | 31/33 | 0 | – |
+| Liger's own tests | 0/4 | – | 9/11 | 0 | – |
+
+**Expansion set and pooled** (`results/expansion/tables.md`, `results/combined/tables.md`; runs on buggy instances, target = the counterexample passes at the fix):
+
+| Method | Expansion: detected (target) | Pooled 15 bugs: detected (target) | Mutants, all 27 | False alarms (14 fixed commits) | Bounded proofs (false) |
+|---|---|---|---|---|---|
+| Full agent (Z3) | 30/33 (19) | 42/45 (30) | 94% | 0 | 15 (3, all on E11) |
+| Agent without Z3 | 27/33 (22) | 37/45 (32) | 95% | 0 | – |
+| Static LLM review | 29/33 (24) | 40/45 (35) | 75% | 0 | – |
+| Random testing (budget-matched) | 27/33 (20) | 36/45 (28) | 89% | 0 | – |
+| Liger's own tests | 0/11 pairs | 0/15 | 81% | 0 | – |
+
+No method detected E11 (RMSNorm, float16 dW accumulation in a block kernel used only from 32768 rows); the full agent's three bounded proofs there are false proofs, because its small proof cases never run that kernel. On three expansion commits the agents often reported an easier co-resident bug instead of the labeled one.
 
 Each step below was tested on a fresh clone. Times and costs are from those runs.
 
@@ -68,7 +96,7 @@ Every call records the serving provider, tokens and cost (`agent/llm.py`). `pyth
 The agent sees an exported Liger-Kernel source tree (no `.git`, so no history or commit messages) at one commit. This downloads those trees from GitHub into `work/trees/`, about 40 MB per commit:
 
 ```bash
-.venv/bin/python scripts/export_trees.py               # all 9 instances (~1 min)
+.venv/bin/python scripts/export_trees.py               # all 31 instances, original + expansion (~3 min)
 .venv/bin/python scripts/export_trees.py --kernel tvd  # just the TVD pair (quick start)
 ```
 
@@ -80,18 +108,21 @@ The agent sees an exported Liger-Kernel source tree (no `.git`, so no history or
 
 This runs the full agent on the TVD loss at a buggy commit:
 1. It builds a sandbox under `work/sandboxes/`.
-2. The agent reads the kernel, tests its hypothesis, and submits a verdict.
+2. The agent reads the kernel and models its gradient in `equivalence_check`. Z3 finds a witness (a tie `p == q`), the tool replays it on the kernel, and the agent confirms with `replay` and submits a verdict.
 3. The harness replays the agent's counterexample with the trusted oracle and scores it.
 
-On a laptop CPU this took 16–30 s and $0.07–0.19.
+On a laptop CPU this took 18–40 s and about $0.04–0.10 (prompt caching on).
 
 Expected output (trimmed):
 ```
+  [tool 2] equivalence_check (3.4s): ... "z3": "sat" ...
 "verdict": "bug",
 "location": "liger/src/liger_kernel/ops/tvd.py:89",   <- the exact line the real fix changed
+"proof_status": "sat",
 "score": "detection",
 "localized": true,
 ```
+On the fixed commit (`--instance tvd@559d33e7`), the expected result is `"score": "correct_no_bug"`, usually with `"proof": "proof"`: every Z3 case UNSAT and both conformance checks passed.
 
 Every run appends one scored line to `results/runs.jsonl` and saves its full trace to `results/traces/<run_id>.json`. To read a trace:
 ```bash
@@ -104,16 +135,58 @@ More examples. Instances are listed in `benchmark/instances.json`; `--condition`
 .venv/bin/python scripts/run_agent.py --instance ce@8c7a5078 --condition static
 ```
 
-**No API key?** `./demo_midway.sh` reproduces the headline TVD result in about 20 s. It runs Liger's recorded test result, random testing, and a live replay of the agent's recorded counterexample on both commits. It needs `export_trees.py --kernel tvd` first.
+**No API key?** `./demo_final.sh` (the final demo, about 1 minute) needs `export_trees.py --kernel tvd` first. It shows:
+- the buggy line;
+- Liger's recorded test result;
+- a live random-testing run;
+- a recorded agent run;
+- a **live re-run of the agent's `equivalence_check`**: the SAT witness replays on the buggy commit and not on the fixed one, and a proof on the fixed commit;
+- the final results table.
+
+`LIVE=1 ./demo_final.sh` also runs the agent live, which needs a key. To re-run the solver check from any recorded trace:
+```bash
+scripts/harness/in_tree.sh 559d33e7 .venv/bin/python scripts/demo/equivalence_demo.py <trace_id> --show-model
+```
 
 ## 6. Reproduce the evaluation
 
-The numbers in the report come from the committed files in `results/`. To rebuild the results table from them:
+### Final evaluation (report)
+The numbers in the final report come from the committed files in `results/final/` (real bugs) and `results/final_mutants/` (mutants). To rebuild the tables and the figure from them:
+```bash
+.venv/bin/python scripts/summarize_final.py   # -> results/final/{summary.json,tables.md}; replays target-bug checks (cached)
+.venv/bin/python scripts/plot_final.py        # -> report/figs/detection.pdf
+```
+
+To re-run the final evaluation from scratch on a laptop (Triton CPU interpreter; this is how the reported final runs were made):
+
+| What | Command | Time / cost |
+|---|---|---|
+| Real bugs: full agent, no-Z3 agent, static review, 3 runs each on the 7 CPU instances (63 runs) | `KV_BACKEND=cpu scripts/gpu/final_batch.sh agents` | ~1 h, ~$11 |
+| Budget-matched random testing (one run per full-agent run, seed 1000k, same execution seconds) | `KV_BACKEND=cpu scripts/gpu/final_batch.sh random` | ~20 min |
+| Mutants: generate, validate with the kill battery, register | `.venv/bin/python scripts/mutants/generate.py && .venv/bin/python scripts/mutants/validate.py && .venv/bin/python scripts/mutants/register.py` | ~30 min |
+| Mutants: the same three conditions + random | `KV_BACKEND=cpu OUT=$PWD/results/final_mutants TAG=final-mutants INSTANCES="$(python3 -c 'import json;print(" ".join(i["instance_id"] for i in json.load(open("benchmark/mutants.json"))["instances"]))')" scripts/gpu/final_batch.sh agents` (then `... random` with the same `OUT`) | ~1 h, ~$6 |
+| Liger's own tests on the mutants (differential against the base commit) | `.venv/bin/python scripts/mutants/liger_tests.py` | several hours |
+
+On a fresh clone, `export_trees.py` followed by `scripts/mutants/register.py` and `scripts/mutants/register.py --expand --max-per-kernel 10` rebuilds the 27 mutant trees (11 original + 16 expansion) in `work/trees/` from the committed `harness_only/mutants/validation{,_batch2}.json`, in seconds, and rewrites the committed mutant files byte for byte. The validation step does not need to be re-run. The mutants' labels live in `harness_only/mutants/`.
+
+### Expansion set (PREREGISTRATION.md deviation 11)
+After the final runs, the benchmark was expanded with 11 more real-bug pairs (22 instances, 10 kernels, 9 of them with new harnesses) and 16 more mutants, under the same methods, budgets and scoring. They are reported as a separate set and pooled with the original set only in addition. Candidate fixes and the reason each was kept or excluded are in `harness_only/expansion_candidates.json`; the vetting and calibration outputs are in `results/calibration_ext/`.
+```bash
+.venv/bin/python scripts/summarize_final.py --set expansion   # -> results/expansion/{summary.json,tables.md}
+.venv/bin/python scripts/summarize_final.py --set combined    # -> results/combined/{summary.json,tables.md}
+.venv/bin/python scripts/error_analysis.py --set expansion    # (and --set combined) per-run solver features
+.venv/bin/python scripts/tables_final.py --set expansion      # (and --set combined) report/tables/*_exp.tex, *_comb.tex
+.venv/bin/python scripts/plot_final.py --expansion results/expansion/summary.json,results/combined/summary.json
+```
+To re-run it: `KV_BACKEND=cpu OUT=$PWD/results/expansion TAG=expansion STREAMS=4 INSTANCES="<the 22 instances with \"set\": \"expansion\" in benchmark/instances.json>" scripts/gpu/final_batch.sh agents`, then `... random` with the same variables (`RANDOM_SHARDS=3` runs it in parallel), `OUT=$PWD/results/expansion_mutants TAG=expansion_mutants` with the 16 expansion mutants, and `.venv/bin/python scripts/harness/liger_tests_pairs.py` for Liger's own tests (differential: a test of the buggy commit's suite that fails on the buggy tree and passes on the fixed tree). A new pair is vetted with `scripts/harness/vet_pair.py --kernel <k> --pr <n> <spec.json>`.
+
+### Midway evaluation (GPU)
+The midway numbers come from `results/runs.jsonl` (tag `midway-prelim`) and `results/gpu/`:
 ```bash
 .venv/bin/python scripts/summarize_results.py     # -> results/midway_table.{md,csv}
 ```
 
-To re-run everything from scratch on a Linux GPU machine, use these scripts from the repo root. They use `.venv-gpu/` (`scripts/gpu/setup_env_linux.sh` creates it). Each writes to `results/`.
+To re-run the GPU pipeline on a Linux GPU machine, use these scripts from the repo root. They use `.venv-gpu/` (`scripts/gpu/setup_env_linux.sh` creates it). Each writes to `results/`. `final_batch.sh` without `KV_BACKEND=cpu` runs the final protocol on two GPUs, including the fljsd pair.
 
 | What | Command | Time / cost |
 |---|---|---|
@@ -141,14 +214,14 @@ The agent needs outbound HTTPS to `openrouter.ai` from the compute node; `phase1
 
 | Path | What it is |
 |---|---|
-| `agent/` | `llm.py` (OpenRouter client), `sandbox.py` (per-run sandbox + guard), `tools.py` (the agent's 8 tools), `prompts.py`, `loop.py` (ReAct loop, budgets: 25 tool calls / 10 min), `score.py` (harness-side scoring) |
-| `oracle/` | `compare.py` (`grad_compare`: kernel in native dtype vs. reference in float64), `tolerances.py` (the tolerance rule, documented), `properties.py` (zero-upstream, layout invariance, no mutation, torch.compile vs eager, determinism), `inputs.py` (JSON input specs), `replay.py`, `conformance.py`, `z3tools.py`, `spaces.py` (each kernel's documented input domain) |
-| `benchmark/` | `instances.json` (9 kernel@commit instances) and, per kernel, the **agent-visible** `task.md`, `entry.py` and `reference.py` |
+| `agent/` | `llm.py` (OpenRouter client), `sandbox.py` (per-run sandbox + guard), `tools.py` (the agent's 9 tools), `prompts.py`, `loop.py` (ReAct loop, budgets: 25 tool calls / 10 min), `score.py` (harness-side scoring) |
+| `oracle/` | `compare.py` (`grad_compare`: kernel in native dtype vs. reference in float64), `tolerances.py` (the tolerance rule, documented), `properties.py` (zero-upstream, layout invariance, no mutation, torch.compile vs eager, determinism), `inputs.py` (JSON input specs), `replay.py`, `conformance.py`, `symbolic.py` (`equivalence_check`: one model source run numerically for conformance and symbolically in Z3), `z3tools.py`, `spaces.py` (each kernel's documented input domain) |
+| `benchmark/` | `instances.json` (31 kernel@commit instances: 9 original, 22 expansion), `mutants.json` (27 mutant instances: 11 original, 16 expansion) and, per kernel, the **agent-visible** `task.md`, `entry.py` and `reference.py` (13 kernels; the expansion kernels' oracle metadata is in `oracle/kernels_ext/`) |
 | `baselines/` | `random_testing.py` (the random-testing baseline) |
-| `harness_only/` | ground truth the agent never sees: `labels.json` (buggy/fixed, bug class, fix lines), issue and fix text, minimal repros, targeted specs, benchmark-construction records |
-| `scripts/` | tree export and verification, GPU drivers (`gpu/`), harness tools (`harness/`), demo helpers |
+| `harness_only/` | ground truth the agent never sees: `labels.json` (buggy/fixed, bug class, fix lines), `mutants/` (mutant labels, candidates, kill-battery validation), issue and fix text, minimal repros, targeted specs, benchmark-construction records |
+| `scripts/` | tree export and verification, batch drivers (`gpu/`, including `final_batch.sh`), mutant generation (`mutants/`), harness tools (`harness/`), `summarize_final.py` and `plot_final.py`, demo helpers (`demo/`) |
 | `tests/` | math checks of the four references (`pytest tests`) |
-| `results/` | runs, traces, calibration, random testing, GPU logs |
+| `results/` | `final/` and `final_mutants/` (final runs, random testing, tables), `expansion/`, `expansion_mutants/` and `combined/` (the expansion set), `traces/` (every agent run), midway runs, calibration (`calibration_ext/` for the expansion kernels), GPU logs |
 
 The agent only ever gets a sandbox containing the exported tree, `task/` and the oracle helpers. Inside it there is no network, no file access outside the sandbox and no process spawning; `agent/sandbox.py` documents the guard.
 

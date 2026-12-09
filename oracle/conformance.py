@@ -23,7 +23,7 @@ import torch
 
 from .compare import _as_tuple, _ref_copy, grad_compare, reduction_size
 from .inputs import build_inputs, clone_like, make_upstream
-from .spaces import ARGS, diff_args, sample
+from .spaces import ARGS, SCOPE_LAYOUTS, diff_args, sample
 from .tolerances import allowed_error
 
 
@@ -54,6 +54,17 @@ def _inject(spec: dict, kernel: str, rng: random.Random) -> dict:
             last = tens[a]["shape"][-1]
             c0 = rng.randrange(0, last)
             tens[a].setdefault("edits", []).append({"cols": [c0, min(last, c0 + max(1, last // 4))], "value": 0.0})
+    # generic layout injection: the same values in a non-contiguous in-scope layout (models are written over values,
+    # so a model that ignores layout-dependent behaviour must not pass on contiguous draws alone)
+    if rng.random() < 0.5:
+        lays = [l for l in SCOPE_LAYOUTS[kernel] if l != "contiguous"]
+        for a, t in tens.items():
+            if t and ARGS[kernel].get(a, {}).get("matrix") and len(t["shape"]) == 2 and rng.random() < 0.7:
+                t["layout"] = rng.choice(lays)
+    # generic upstream injection: a non-unit upstream gradient
+    up = s.get("upstream") or {"kind": "ones"}
+    if up.get("kind") == "ones" and rng.random() < 0.5:
+        s["upstream"] = {"kind": "scalar", "value": rng.choice([-1.5, 0.5, 2.0, 3.0])}
     return s
 
 
@@ -86,6 +97,9 @@ def conformance_check(model, kernel_fn, ref_fn, kernel: str, n_trials: int = 24,
             trials.append({"trial": i, "agree": False, "reason": f"kernel raised {type(e).__name__}: {e}"[:300]})
             continue
         diff = [k for k, v in args.items() if isinstance(v, torch.Tensor) and v.requires_grad]
+        if not diff or not outs[0].requires_grad:  # forward-only call: there is no gradient to compare
+            trials.append({"trial": i, "agree": True, "skipped": "no input requires grad"})
+            continue
         kres = {"output": outs[0]}
         up64 = make_upstream(built.upstream, outs[0], torch.float64, int(spec.get("seed", 0)))
         if diff and outs[0].requires_grad:
@@ -122,5 +136,6 @@ def conformance_check(model, kernel_fn, ref_fn, kernel: str, n_trials: int = 24,
                        "shapes": {k: t["shape"] for k, t in spec["tensors"].items() if t},
                        "kwargs": spec.get("kwargs"), "edits": {k: t.get("edits") for k, t in spec["tensors"].items() if t and t.get("edits")}})
     bad = [t for t in trials if not t["agree"]]
-    return {"conformance": "pass" if not bad and trials else "fail", "n_trials": len(trials), "n_disagree": len(bad),
+    used = [t for t in trials if not t.get("skipped")]
+    return {"conformance": "pass" if not bad and used else "fail", "n_trials": len(used), "n_disagree": len(bad),
             "first_disagreements": bad[:3], "seconds": round(time.time() - t0, 3)}

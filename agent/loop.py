@@ -11,11 +11,11 @@ import time
 from pathlib import Path
 
 from .llm import OpenRouterClient, record_to_dict
-from .prompts import AGENT, NO_Z3_NOTE, STATIC, user_message
+from .prompts import AGENT, AGENT_NO_Z3, NO_Z3_NOTE, STATIC, user_message
 from .sandbox import ROOT, Sandbox
 from .tools import FULL, NO_Z3, STATIC as STATIC_TOOLS, ToolRunner, schemas
 
-CONDITIONS = {"full": (AGENT, FULL), "no_z3": (AGENT + NO_Z3_NOTE, NO_Z3), "static": (STATIC, STATIC_TOOLS)}
+CONDITIONS = {"full": (AGENT, FULL), "no_z3": (AGENT_NO_Z3 + NO_Z3_NOTE, NO_Z3), "static": (STATIC, STATIC_TOOLS)}
 
 
 def run_agent(instance: dict, condition: str = "full", max_calls: int = 25, max_seconds: float = 600.0,
@@ -30,7 +30,7 @@ def run_agent(instance: dict, condition: str = "full", max_calls: int = 25, max_
                 {"role": "user", "content": user_message(task_md, instance["kernel"])}]
     tools = schemas(tool_names)
     t0 = time.time()
-    calls, verdict, nudges, stop_reason = [], None, 0, None
+    calls, verdict, nudges, stop_reason, gated = [], None, 0, None, False
     trace = {"run_id": sb.run_id, "instance_id": instance["instance_id"], "condition": condition, "model": client.model,
              "provider_prefs": client.provider_prefs(), "max_calls": max_calls, "max_seconds": max_seconds,
              "backend": sb.backend, "events": []}
@@ -80,6 +80,11 @@ def run_agent(instance: dict, condition: str = "full", max_calls: int = 25, max_
                 out = json.dumps({"error": "tool-call budget exhausted"})
             elif args is not None and name not in tool_names:
                 out = json.dumps({"error": f"unknown tool {name}"})
+            elif (args is not None and name == "submit_verdict" and condition == "full" and not gated
+                  and not any(c["name"] == "equivalence_check" for c in calls)):
+                gated = True  # the full agent's protocol: one symbolic check before a verdict (enforced once)
+                out = json.dumps({"error": "protocol: call equivalence_check at least once before submit_verdict "
+                                           "(see the system prompt), then submit again"})
             elif args is not None and name == "submit_verdict":
                 verdict = args
                 out = json.dumps({"ok": True})
@@ -99,8 +104,13 @@ def run_agent(instance: dict, condition: str = "full", max_calls: int = 25, max_
                    "evidence": f"forced: {stop_reason}", "proof_status": "none", "forced": True}
     record = {"run_id": sb.run_id, "run_tag": run_tag, "instance_id": instance["instance_id"], "kernel": instance["kernel"],
               "commit": instance["commit"], "condition": condition, "verdict": verdict, "stop_reason": stop_reason,
-              "tool_calls": len(calls), "tool_counts": {n: sum(c["name"] == n for c in calls) for n in tool_names},
-              "wall_seconds": round(wall, 2), "gpu_seconds": round(sb.exec_seconds, 2), "backend": sb.backend,
+              "tool_calls": len(calls), "protocol_gate_fired": gated, "tool_counts": {n: sum(c["name"] == n for c in calls) for n in tool_names},
+              "wall_seconds": round(wall, 2),
+              # GPU-seconds (PREREGISTRATION.md): sandboxed executions that run the kernel; free-form z3_check runs are
+              # CPU-only and logged separately (equivalence_check also runs the kernel for conformance, so it counts)
+              "gpu_seconds": round(sum(e["seconds"] for e in sb.exec_log if e["label"] != "z3"), 2),
+              "z3_seconds": round(sum(e["seconds"] for e in sb.exec_log if e["label"] == "z3"), 2),
+              "exec_seconds": round(sb.exec_seconds, 2), "backend": sb.backend,
               "usage": client.usage.totals()}
     trace["record"] = record
     tdir = ROOT / "results" / "traces"

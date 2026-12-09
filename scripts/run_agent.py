@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--instance", required=True)
     ap.add_argument("--condition", default="full", choices=["full", "no_z3", "static"])
     ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--run-index", type=int, default=0, help="index of the first run (for runs scheduled one at a time)")
     ap.add_argument("--tag", default="")
     ap.add_argument("--no-score", action="store_true")
     ap.add_argument("--max-calls", type=int, default=25)
@@ -34,11 +35,14 @@ def main():
     ap.add_argument("--runs-file", default=str(ROOT / "results" / "runs.jsonl"),
                     help="JSONL to append to (use one file per process when running in parallel on NFS)")
     a = ap.parse_args()
-    inst = {i["instance_id"]: i for i in json.loads((ROOT / "benchmark" / "instances.json").read_text())["instances"]}[a.instance]
+    insts = json.loads((ROOT / "benchmark" / "instances.json").read_text())["instances"]
+    if (ROOT / "benchmark" / "mutants.json").exists():
+        insts += json.loads((ROOT / "benchmark" / "mutants.json").read_text())["instances"]
+    inst = {i["instance_id"]: i for i in insts}[a.instance]
     for k in range(a.runs):
         print(f"=== {a.instance} condition={a.condition} run {k + 1}/{a.runs}")
         rec = run_agent(inst, condition=a.condition, max_calls=a.max_calls, max_seconds=a.max_seconds, run_tag=a.tag)
-        rec["run_index"] = k
+        rec["run_index"] = a.run_index + k
         rec["env"] = env_record()
         rec["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if not a.no_score:

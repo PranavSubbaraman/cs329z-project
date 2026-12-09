@@ -108,3 +108,109 @@ been revised before any baseline run, and the revision recorded here.
    - All four flce preliminary random runs are redone. The superseded results are in
      `results/prelim_random_v3_flce_v1/`.
    - The agent and static-review runs, made with the previous `task.md` wording, are unaffected: none used V = 1.
+5. **2026-12-07, agent method (RQ2): the solver interface was redesigned after the midway runs, before any final
+   run.** At midway the full agent called `z3_check` in 0 of 9 runs, so RQ2 could not be answered. Changes, all
+   frozen before the final runs:
+   - New tool `equivalence_check` (`oracle/symbolic.py`). The agent writes one source that defines
+     `kernel_model(x, ops)` and `reference_model(x, ops)`. That one source is run two ways: numerically, where the
+     kernel model is conformance-checked against the real kernel and the reference model against the float64
+     reference autograd; and symbolically, as Z3 reals at small concrete shapes, where the solver checks whether the
+     two models can differ. A SAT witness is turned into an input spec and replayed automatically. This replaces the
+     previous unlinked pair of `z3_check` and `conformance_check`, where nothing tied the proved model to the
+     conformance-checked one. `z3_check` and `conformance_check` remain available.
+   - Conformance trials also get generic layout injection (non-contiguous in-scope layouts) and non-unit upstream
+     injection. Trials in which no input requires grad are skipped instead of failing.
+   - Full-agent protocol: at least one `equivalence_check` before `submit_verdict`. The prompt says so, and the loop
+     rejects the first verdict submitted without one.
+   - Prompts: the full agent gets a paragraph on symbolic checking that the no-Z3 agent does not. The shared text
+     (common guidance, testing method, rules, budgets) is identical across the two agent conditions, and static
+     review is unchanged.
+   - The no-Z3 condition removes both solver tools (`z3_check`, `equivalence_check`).
+   - The midway agent and static runs are preliminary and superseded. They stay in `results/runs.jsonl` with tag
+     `midway-prelim`.
+6. **2026-12-07, scoring: a proof is credited only from an `equivalence_check` result with `proof=true`** (UNSAT on
+   every case, both conformance checks pass for the same model source, and every differentiable argument is
+   compared). The previous rule credited any `z3_check` UNSAT together with any passing `conformance_check` anywhere
+   in the trace, which could combine two different models. It was never triggered (0 Z3 calls at midway). Proofs
+   remain bounded: real arithmetic, the cases' shapes and integer values, transcendental functions abstracted.
+7. **2026-12-07, accounting.**
+   - GPU-seconds now exclude free-form `z3_check` executions, which are CPU-only and logged as `z3_seconds`, as
+     this document always specified. `equivalence_check` runs the kernel for conformance, so its whole time counts
+     as GPU-seconds. That overstates the agent's GPU use and gives budget-matched random testing slightly more
+     budget.
+   - Anthropic prompt caching is enabled through OpenRouter (`KV_PROMPT_CACHE=1`). It changes cost and latency, not
+     what the model sees.
+8. **2026-12-07, execution backend for the final runs: Triton CPU interpreter instead of the A4000 GPU.**
+   - The cluster account no longer has the `atlas` association that gave access to the A4000 partition, and the
+     partitions it can still use have only pre-Ampere GPUs. Those cannot run the torch cu132 wheels, because CUDA 13
+     dropped compute capability below 7.5.
+   - The final runs (agent, no-Z3 agent, static review, budget-matched random testing) therefore use the Triton CPU
+     interpreter (`TRITON_INTERPRET=1`) on the author's laptop (Apple M2 Pro, 12 cores). The repository has supported
+     this since Phase 1, and every scope in `task.md` was written to hold on it.
+   - "GPU-seconds" are then execution seconds on the CPU, measured the same way.
+   - Agent runs ran as two serial streams plus a static-review stream (no execution) on one machine, so CPU contention
+     inflates the agent's measured seconds. Random testing runs afterwards, alone, with those seconds as its budget.
+     The contention only gives random testing more effective compute.
+   - The fljsd pair (P4) is excluded from the final runs: its fix only takes effect on CUDA with compute capability
+     8.0 or higher, so on CPU the two commits behave identically. Its midway GPU results (one run per condition, midway
+     protocol) are reported separately and labeled as such.
+   - Liger's own test results are the GPU results recorded in Phase 1.
+9. **2026-12-07, benchmark extension: mechanically generated mutants, added before any mutant run.**
+   - Single-token mutants (relational operator, arithmetic operator, constant) of the gradient-path functions of the
+     clean base commits tvd@559d33e7, ce@8c7a5078 and flce@ae47958e (`scripts/mutants/generate.py`). 16 were drawn per
+     kernel with seed 2026.
+   - A mutant is kept iff a fixed battery of 40 small in-domain specs (seeds 50000+, generic injections) shows a
+     violation on the mutant that the base does not show on the same spec, and the mutant is not crash-only
+     (`validate.py`). Up to 4 killed mutants per kernel were then drawn with seed 7 (`register.py`): 11 mutants.
+   - Scoring is the same as for real bugs, plus the kill criterion: a detection's counterexample must show a violation
+     on the mutant that it does not show on the base commit. The localization target is the mutated line.
+   - Runs: 3 per LLM condition per mutant, budget-matched random testing as above, and Liger's own test files on CPU,
+     differential against the base: a mutant counts as caught iff a test that passes at the base fails on it.
+   - Random testing on mutants applies the same kill criterion online (`baselines/random_testing.py --base-commit`,
+     added before any mutant random run): a violating spec is replayed on the base commit, and testing continues
+     unless the mutant shows a violation the base does not show on that spec. Otherwise random testing on CE mutants
+     would stop at the base's pre-existing #1594 violation, which the battery found on 28 of 40 specs. Base replays
+     are not charged to the budget, which favors random testing.
+   - Purpose: contamination control, since mutants cannot be memorized. The kill-based selection favors mutants that
+     random inputs can expose, which favors the random baseline.
+10. **2026-12-07, scoring of random testing: its counterexample is replayed like every other claim, decided before
+    any final random run.**
+    - The random tester's claimed counterexample is now replayed by the harness's trusted replay in a fresh process
+      on the instance's tree, exactly like an agent's claim, and for mutants it must also pass the kill criterion.
+      Before, it was taken as confirmed because the tester runs the oracle itself.
+    - Reason: one mutant (`mut09tvd`, an out-of-bounds store) makes the CPU interpreter abort nondeterministically,
+      so a violation seen in one process may not replay in another. Agent claims on it already face this.
+    - A random-testing run that aborts is recorded as `crash` (no claim) rather than dropped.
+11. **2026-12-08, benchmark expansion after the final runs, protocol fixed before any method runs on a new instance.**
+    - Why: 4 real bugs on CPU and 11 mutants are too few for the comparisons to be more than anecdotes. The expansion
+      is decided after the results in deviations 1-10 were seen, so it is reported as a separate *expansion set*,
+      alongside (not instead of) the original set, and combined only in addition.
+    - Real-bug candidates: every merged Liger-Kernel PR whose title describes a correctness fix to a Triton op under
+      `src/liger_kernel/ops/*.py` (not the cutedsl / cutile / NPU backends, not perf, compile, import, packaging,
+      monkey-patching or test-only changes), found by GitHub search on grad / backward / gradient / fix / bug /
+      incorrect / wrong (2026-12-08). Excluded up front: fixes whose failure needs GPU-only behavior (int32 overflow at
+      very large shapes, CUDA grid limits, Blackwell-specific paths) or is a crash rather than a wrong result.
+    - A candidate becomes a pair (buggy = the fix commit's parent, fixed = the fix commit) iff a harness-only targeted
+      spec, within the kernel's documented domain, violates on the buggy tree and passes on the fixed tree on the CPU
+      interpreter, and calibration with random specs on the fixed tree raises no false alarm. Kernels without a
+      harness get one (plain-PyTorch reference, neutral `task.md`, input sampler) before any agent run, written from
+      the kernel's documentation and the fixed code's contract, never from the bug. Candidates that do not reproduce
+      are listed with the reason (`harness_only/expansion_candidates.json`). Two further rules, fixed while vetting
+      and before any method ran on a new instance: the kernel's existing entry point and `task.md` must apply
+      unchanged to both trees (the CE entry passes `return_predicted_tokens`, added in #1091 on 2026-02-19, so older
+      CE fixes such as #435 and #680 cannot run as is), and a fix for a bug already in the original set is not added
+      again (#1604 fixes B5).
+    - Mutants: a second batch drawn from the candidates not sampled before (seed 2027; 24 CE and 40 FL-CE candidates,
+      ids from 48 on), validated by the same kill battery; TVD reuses the 9 killed but unregistered mutants of the first
+      batch. Up to 10 killed mutants per kernel in total (the original 11 stay), drawn with seed 7.
+    - Methods, budgets, prompts, scoring, the oracle and the tolerance rule are unchanged. Each new instance gets the
+      same runs as the original set: 3 per LLM condition, budget-matched random testing, Liger's own tests (CPU,
+      differential: a bug counts as caught iff a test of the buggy commit's suite fails on the buggy tree and passes
+      on the fixed tree).
+    - Execution notes (2026-12-08, recorded while the runs were in progress; no protocol change): besides the GitHub
+      search, a sweep classified every commit touching `src/liger_kernel/ops/` and checked the wrong-result fixes with
+      a script on the CPU interpreter; its finds are listed in `harness_only/expansion_candidates.json` with the
+      decision (most lack a harness, or the kernel's entry point does not import on 2024 trees). On the CPU interpreter
+      the expansion's agent runs use four serial execution streams instead of two (12 cores, two threads per run) and
+      random testing may run in parallel shards; budgets are unchanged (wall-clock limit per agent run, execution
+      seconds matched per random run).

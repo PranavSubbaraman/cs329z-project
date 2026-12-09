@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import textwrap
 
+from oracle.symbolic import OPS_DOC
+
 from .sandbox import Sandbox
 
 MAX_OUT = 12000  # characters of tool output returned to the model
@@ -53,13 +55,44 @@ TOOLS = {
                         "be left uninterpreted (z3.Function)."),
         "parameters": {"type": "object", "properties": {"script": {"type": "string"}}, "required": ["script"]},
     },
+    "equivalence_check": {
+        "description": ("Symbolic check of one hypothesis, in a single call. model_source is Python defining "
+                        "`def kernel_model(x, ops)` (the gradient exactly as the kernel's source computes it: branches, masks, "
+                        "scale factors, how the upstream gradient is applied) and `def reference_model(x, ops)` (the derivative "
+                        "of task/reference.py's math, with autograd's conventions at non-differentiable points), and optionally "
+                        "`def assumptions(x, ops)` (list of boolean expressions for domain constraints). x maps each tensor "
+                        "argument and kwarg to its value (arguments left at their default appear with the entry point's "
+                        "default, e.g. None) and 'upstream' to the upstream gradient (0-d for a reduced loss, the output's "
+                        "shape otherwise). Both return {'grad_<arg>': ..., optionally 'output': ...}. Use only the ops below, "
+                        "operators and tensor methods (no torch calls, no Python if/else on floating values: use ops.where).\n"
+                        + OPS_DOC + "\n"
+                        "The tool (1) runs kernel_model against the real kernel and reference_model against the float64 "
+                        "reference on random in-domain inputs with injected ties, zeros, layouts and upstream values "
+                        "(conformance); (2) on small cases (concrete shapes, integer tensors and kwargs; default cases cover "
+                        "the main kwargs, or pass your own `cases` as input specs with small shapes) makes every floating "
+                        "input and the upstream gradient a Z3 real and asks whether any entry of the two models can differ. "
+                        "exp/log are uninterpreted and softmax/log_softmax/logsumexp share one uninterpreted log-sum-exp, so "
+                        "abstract those sub-computations the same way in both models. SAT: the witness becomes an input spec "
+                        "that is replayed on the kernel (witness_replay). proof=true (UNSAT on every case, both conformance "
+                        "checks pass, every differentiable argument compared) is a bounded proof of equivalence relative to "
+                        "the two models. Example shape of a model source (a squared-error op, not this task): "
+                        "def kernel_model(x, ops):\n    d = x['a'] - x['b']\n    s = 1.0 / d.numel() if x['reduction'] == 'mean' else 1.0\n"
+                        "    return {'grad_a': 2 * d * s * x['upstream']}\n"
+                        "def reference_model(x, ops):\n    s = 1.0 / x['a'].numel() if x['reduction'] == 'mean' else 1.0\n"
+                        "    return {'grad_a': 2 * (x['a'] - x['b']) * s * x['upstream']}"),
+        "parameters": {"type": "object", "properties": {
+            "model_source": {"type": "string"},
+            "cases": {"type": "array", "items": {"type": "object"},
+                      "description": "optional: up to 8 input specs with small shapes (<= 96 floating scalars each)"},
+            "n_trials": {"type": "integer", "default": 24}}, "required": ["model_source"]},
+    },
     "conformance_check": {
         "description": ("Check that your model of the kernel behaves like the real kernel: model_fn is Python source defining "
                         "`def model(inputs: dict) -> dict`. inputs holds float64 copies of every tensor argument, the kwargs, and "
                         "'upstream' (the float64 upstream gradient). It returns {'grad_<arg>': tensor, ...} (optionally 'output'). "
                         "The model is compared with the kernel under the oracle's tolerance rule on random in-domain inputs, "
-                        "including generic special values (shared entries across inputs, zeroed ranges). A proof counts only if "
-                        "this passes."),
+                        "including generic special values (shared entries across inputs, zeroed ranges, non-contiguous "
+                        "layouts, non-unit upstream gradients)."),
         "parameters": {"type": "object", "properties": {"model_fn": {"type": "string"},
                                                          "entry_point": {"type": "string", "default": "entry.py:kernel"},
                                                          "n_trials": {"type": "integer", "default": 24}},
@@ -85,8 +118,9 @@ TOOLS = {
     },
 }
 
-FULL = ["list_files", "read_file", "run_gradient_test", "check_properties", "z3_check", "conformance_check", "replay", "submit_verdict"]
-NO_Z3 = [t for t in FULL if t != "z3_check"]
+FULL = ["list_files", "read_file", "run_gradient_test", "check_properties", "equivalence_check", "z3_check",
+        "conformance_check", "replay", "submit_verdict"]
+NO_Z3 = [t for t in FULL if t not in ("z3_check", "equivalence_check")]
 STATIC = ["list_files", "read_file", "submit_verdict"]
 
 
@@ -188,6 +222,20 @@ class ToolRunner:
         """
         return self._run_json(body, {"model_fn": model_fn, "entry_point": entry_point, "n_trials": min(int(n_trials), 48)}, 300, "conform")
 
+    def t_equivalence_check(self, model_source, cases=None, n_trials=24):
+        body = """
+        from oracle.symbolic import equivalence_check
+        kernel, reference = load_task()
+        r = equivalence_check(ARGS['model_source'], kernel, reference, kernel_name(), cases=ARGS.get('cases'),
+                              n_trials=int(ARGS['n_trials']))
+        print('RESULT ' + json.dumps(r, default=str))
+        """
+        if cases is not None and not isinstance(cases, list):
+            return {"error": "cases must be a list of input specs"}
+        out = self._run_json(body, {"model_source": model_source, "cases": cases,
+                                    "n_trials": max(8, min(int(n_trials or 24), 48))}, 300, "equiv")
+        return _compact_equiv(out)
+
     def t_replay(self, assignment):
         body = """
         r = replay(ARGS['assignment'])
@@ -197,3 +245,21 @@ class ToolRunner:
         print('RESULT ' + json.dumps(r, default=str))
         """
         return self._run_json(body, {"assignment": assignment}, 300, "replay")
+
+
+def _compact_equiv(out: dict) -> dict:
+    """Keep the equivalence_check result readable: per-case essentials, one witness spec, the first replay."""
+    r = out.get("result")
+    if not isinstance(r, dict) or "cases" not in r:
+        return out
+    cases, shown_witness = [], False
+    for c in r["cases"]:
+        d = {k: c[k] for k in ("case", "z3", "keys", "kwargs", "integer_args", "shapes", "differs_at", "witness_replay",
+                               "error", "reason", "seconds") if k in c and c[k] not in (None, [], {})}
+        if c.get("z3") == "sat" and not shown_witness:
+            d["witness_spec"] = c.get("witness_spec")
+            d["witness_values"] = c.get("witness_values")
+            shown_witness = True
+        cases.append(d)
+    r = {**r, "cases": cases}
+    return {**out, "result": r}
