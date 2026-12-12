@@ -1,6 +1,6 @@
 # Finding silent gradient bugs in Triton training kernels
 
-CS 329Z project. An LLM agent reads a fused Triton kernel's source (from [Liger-Kernel](https://github.com/linkedin/Liger-Kernel)), guesses which input condition could break its hand-written backward pass, builds inputs that trigger it, and checks the gradients against a float64 PyTorch reference. A bug claim counts only if the harness can replay it.
+An LLM agent reads a fused Triton kernel's source (from [Liger-Kernel](https://github.com/linkedin/Liger-Kernel)), guesses which input condition could break its hand-written backward pass, builds inputs that trigger it, and checks the gradients against a float64 PyTorch reference. A bug claim counts only if the harness can replay it.
 
 The agent can also use Z3 through `equivalence_check` (`oracle/symbolic.py`). It writes one model source with a `kernel_model` (the gradient as the kernel computes it) and a `reference_model` (the derivative of the math), and the tool runs that source two ways:
 - **Numerically:** each model is conformance-checked against what it describes, either the real kernel or the reference's float64 autograd.
@@ -29,11 +29,11 @@ Supplementary experiments, each fixed in `PREREGISTRATION.md` before it ran: ran
 A classmate with a laptop (macOS or Linux, no GPU) can run this. Without an API key you get the demo; with one, a live agent run (~30 s, ~$0.05).
 
 ```bash
-git clone -b dev https://github.com/PranavSubbaraman/cs329z-project.git && cd cs329z-project
+git clone https://github.com/PranavSubbaraman/cs329z-project.git && cd cs329z-project
 python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
-./scripts/install_triton_macos.sh                    # macOS only: builds Triton 3.9.0 (~15-25 min, ~7 GB)
-.venv/bin/python -m pytest tests -q                  # 582 reference math checks, ~5 s
-.venv/bin/python scripts/export_trees.py --kernel tvd   # the two TVD-loss source trees (~40 MB each)
+./scripts/install_triton_macos.sh                    # macOS only: builds Triton 3.9.0 from source
+.venv/bin/python -m pytest tests -q                  # 582 reference math checks
+.venv/bin/python scripts/export_trees.py --kernel tvd   # the two TVD-loss source trees
 
 ./demo_final.sh                                      # no key needed, ~25 s (see below)
 
@@ -69,7 +69,7 @@ On the fixed commit (`--instance tvd@559d33e7`), expect `"score": "correct_no_bu
 ## 2. Install dependencies
 
 ```bash
-git clone -b dev https://github.com/PranavSubbaraman/cs329z-project.git   # all results are on the dev branch
+git clone https://github.com/PranavSubbaraman/cs329z-project.git
 cd cs329z-project
 ```
 
@@ -83,18 +83,18 @@ python3 -m venv .venv
 ```bash
 uv venv --seed --python 3.12 .venv          # or: python3.12 -m venv .venv
 uv pip install --python .venv/bin/python -r requirements.txt
-./scripts/install_triton_macos.sh            # clones + builds triton v3.9.0 into .deps/ (~15-25 min, ~7 GB)
+./scripts/install_triton_macos.sh            # clones + builds triton v3.9.0 into .deps/
 ```
 
 Check the install:
 ```bash
-.venv/bin/python -m pytest tests -q                          # 582 reference math checks, ~5 s
+.venv/bin/python -m pytest tests -q
 TRITON_INTERPRET=1 .venv/bin/python scripts/env_report.py   # versions and backend; omit TRITON_INTERPRET on a GPU
 ```
 
 **Benchmark sources.** The agent sees an exported Liger-Kernel source tree (no `.git`, so no history or commit messages) at one commit. This downloads those trees from GitHub into `work/trees/`, about 40 MB per commit:
 ```bash
-.venv/bin/python scripts/export_trees.py               # all 31 instances, original + expansion (~3 min)
+.venv/bin/python scripts/export_trees.py               # all 31 instances, original + expansion
 .venv/bin/python scripts/export_trees.py --kernel tvd  # just the TVD pair (quick start)
 # after the full export: the 27 mutant trees, rebuilt in seconds from the committed kill-battery validation
 .venv/bin/python scripts/mutants/register.py && .venv/bin/python scripts/mutants/register.py --expand --max-per-kernel 10
@@ -209,13 +209,6 @@ These scripts use `.venv-gpu/` (`scripts/gpu/setup_env_linux.sh` creates it) and
 | Oracle checks: targeted input per bug, plus calibration with 100 random specs per fixed commit | `scripts/gpu/phase2_gpu.sh 100` | ~10 min |
 | Random differential testing (≤200 specs per instance, seed 0) | `scripts/gpu/prelim_random_gpu.sh` | ~10 min |
 | Agent + static review on all 9 original instances (18 runs, 3 in parallel) | `scripts/gpu/midway_batch.sh agents` | ~30 min, ~$11 |
-
-On a Slurm cluster (how the midway runs were made, on Stanford SC): allocate a GPU, then run the scripts inside the allocation. The agent needs outbound HTTPS to `openrouter.ai` from the compute node (`phase1_gpu.sh` checks this); put the key in `.env` with `chmod 600`.
-```bash
-salloc --no-shell --partition=<gpu-partition> --account=<account> --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=04:00:00
-srun --jobid=<jobid> --overlap scripts/gpu/setup_env_linux.sh        # once
-srun --jobid=<jobid> --overlap scripts/gpu/phase1_gpu.sh             # etc.
-```
 
 ## 6. Repository layout
 
