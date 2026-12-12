@@ -153,7 +153,7 @@ def mutants(_usage):
             rs = [by[(m,) + k] for k in ks if (m,) + k in by]
             agg[m] = {"runs": len(rs), "detections": sum(map(det, rs)),
                       "localized": sum(bool(r.get("localized")) for r in rs),
-                      "outcomes": dict(Counter(r["outcome"] for r in rs)),
+                      "outcomes": dict(sorted(Counter(r["outcome"] for r in rs).items())),
                       "cost_per_run": statistics.mean([r.get("cost") or 0 for r in rs]) if rs else 0,
                       "cost_total": sum(r.get("cost") or 0 for r in rs),
                       "wall_per_run": statistics.mean([r["wall"] for r in rs]) if rs else 0,
@@ -167,7 +167,7 @@ def mutants(_usage):
                 if a and b:
                     c["both" if det(a) and det(b) else "only_claude_code" if det(a) else
                       f"only_{m}" if det(b) else "neither"] += 1
-            paired[f"vs_{m}"] = dict(c)
+            paired[f"vs_{m}"] = dict(sorted(c.items()))
         return {"n": len(ks), "aggregate": agg, "paired": paired}
 
     scopes = {"run index 0": scope(sorted(k for k in keys if k[1] == 0))}
@@ -187,8 +187,8 @@ def mutants(_usage):
     ev = {(r["instance_id"], r["run_index"]): harness_events(r) for r in ccr}
     diag = {"audit_flagged": sum(bool(r["audit"]["flagged"]) for r in ccr),
             "outside_refs": sum(r["audit"]["outside_refs"] for r in ccr),
-            "stop_reasons": dict(Counter(r["stop_reason"] or "verdict" for r in ccr)),
-            "verdicts": dict(Counter(r["verdict"].get("verdict") for r in ccr)),
+            "stop_reasons": dict(sorted(Counter(r["stop_reason"] or "verdict" for r in ccr).items())),
+            "verdicts": dict(sorted(Counter(r["verdict"].get("verdict") for r in ccr).items())),
             "estimated_cost_total": sum(r["usage"]["cost_usd"] or 0 for r in ccr),
             "key_delta_total": sum(r["usage"].get("cost_usd_key_delta") or 0 for r in ccr),
             "key_delta_runs": sum(r["usage"].get("cost_usd_key_delta") is not None for r in ccr),
@@ -274,7 +274,7 @@ def main():
             "detection_rate": rate(rb, buggy_by_k, lambda r: r["outcome"] == "detection"),
             "target_rate": rate(rb, buggy_by_k, lambda r: r["outcome"] == "detection" and r.get("target", True)),
             "localization_rate": rate(rb, buggy_by_k, lambda r: bool(r.get("localized"))),
-            "buggy_outcomes": dict(Counter(r["outcome"] for r in rb)),
+            "buggy_outcomes": dict(sorted(Counter(r["outcome"] for r in rb).items())),
             "false_alarms": sum(r["outcome"] == "false_alarm" for r in rf),
             "flags": sum(r["outcome"] == "possible_new_bug" for r in rf),
             "inconclusive_fixed": sum(r["outcome"] == "inconclusive" for r in rf),
@@ -299,7 +299,7 @@ def main():
                 if a and b:
                     c[("both" if pred(a) and pred(b) else "only_claude_code" if pred(a) else
                        f"only_{m}" if pred(b) else "neither")] += 1
-            paired[f"{what}_vs_{m}"] = dict(c)
+            paired[f"{what}_vs_{m}"] = dict(sorted(c.items()))
 
     # per instance
     per = []
@@ -322,14 +322,14 @@ def main():
     diag = {"audit_flagged": sum(bool(r["audit"]["flagged"]) for r in ccr),
             "outside_refs": sum(r["audit"]["outside_refs"] for r in ccr),
             "denied_tool_calls": sum(r["denied_tool_calls"] for r in ccr), "nudges": sum(r["nudges"] for r in ccr),
-            "stop_reasons": dict(Counter(r["stop_reason"] or "verdict" for r in ccr)),
-            "verdicts": dict(Counter(r["verdict"].get("verdict") for r in ccr)),
+            "stop_reasons": dict(sorted(Counter(r["stop_reason"] or "verdict" for r in ccr).items())),
+            "verdicts": dict(sorted(Counter(r["verdict"].get("verdict") for r in ccr).items())),
             "forced_verdicts": sum(bool(r["verdict"].get("forced")) for r in ccr),
             "thinking_tokens_per_run": statistics.mean([r["usage"].get("reasoning_tokens") or 0 for r in ccr]) if ccr else None,
             "providers": sorted({p for r in ccr for p in r["usage"].get("providers") or []}),
             # Anthropic-style ids ("msg_01...") vs Vertex/Bedrock-tagged ones; the full ids are in the traces.
-            "message_ids": dict(Counter(("vrtx" if "vrtx" in p else "bdrk" if "bdrk" in p else "msg_01")
-                                        for r in ccr for p in r["usage"].get("message_id_prefixes") or []))}
+            "message_ids": dict(sorted(Counter(("vrtx" if "vrtx" in p else "bdrk" if "bdrk" in p else "msg_01")
+                                        for r in ccr for p in r["usage"].get("message_id_prefixes") or []).items()))}
     ev = {(r["instance_id"], r["run_index"]): harness_events(r) for r in ccr}
     tot = sum(ev.values(), Counter())
     out_by = {(r["instance"], r["run_index"]): r for r in rows if r["method"] == "claude_code"}
@@ -344,8 +344,8 @@ def main():
         "key_delta_batch": round(20.40 - 11.87, 2),
         "tool_use_blocks": dict(sorted(tot.items())),
         "runs_with_backgrounded_command": len(bg),
-        "outcomes_with_backgrounded_command": dict(Counter(out_by[k]["outcome"] for k in bg if k in out_by)),
-        "outcomes_without_backgrounded_command": dict(Counter(out_by[k]["outcome"] for k in ev if k not in bg and k in out_by)),
+        "outcomes_with_backgrounded_command": dict(sorted(Counter(out_by[k]["outcome"] for k in bg if k in out_by).items())),
+        "outcomes_without_backgrounded_command": dict(sorted(Counter(out_by[k]["outcome"] for k in ev if k not in bg and k in out_by).items())),
         "timeouts": sorted(f"{r['instance_id']} run {r['run_index']}" for r in ccr
                            if (r["stop_reason"] or "").startswith("wall-clock")),
         "timeouts_with_backgrounded_command": sum(1 for r in ccr if (r["stop_reason"] or "").startswith("wall-clock")

@@ -10,7 +10,7 @@ Runs per round (run index: commits): {0: 29, 1: 29, 2: 29}. Every method on the 
 
 Buggy-run outcomes: Agent w/o Z3 (published): {'detection': 37, 'miss': 7, 'miss_unconfirmed_claim': 1}; Full agent (published): {'detection': 42, 'miss': 3}; Claude Code: {'detection': 34, 'miss': 11}
 
-Paired by (buggy commit, run index): detection_vs_no_z3: {'both': 32, 'only_no_z3': 5, 'only_claude_code': 2, 'neither': 6}; target_vs_no_z3: {'both': 26, 'only_no_z3': 6, 'neither': 12, 'only_claude_code': 1}; detection_vs_full: {'both': 34, 'only_full': 8, 'neither': 3}; target_vs_full: {'both': 25, 'only_full': 5, 'neither': 13, 'only_claude_code': 2}
+Paired by (buggy commit, run index): detection_vs_no_z3: {'both': 32, 'neither': 6, 'only_claude_code': 2, 'only_no_z3': 5}; target_vs_no_z3: {'both': 26, 'neither': 12, 'only_claude_code': 1, 'only_no_z3': 6}; detection_vs_full: {'both': 34, 'neither': 3, 'only_full': 8}; target_vs_full: {'both': 25, 'neither': 13, 'only_claude_code': 2, 'only_full': 5}
 
 | Instance | Side | Agent w/o Z3 (published) | Full agent (published) | Claude Code |
 |---|---|---|---|---|
@@ -130,8 +130,8 @@ Claude Code diagnostics (real-bug batch; isolation audit, stop reasons, cost, ha
  },
  "verdicts": {
   "bug": 42,
-  "no_bug": 39,
-  "inconclusive": 6
+  "inconclusive": 6,
+  "no_bug": 39
  },
  "forced_verdicts": 6,
  "thinking_tokens_per_run": 689.3448275862069,
@@ -159,17 +159,17 @@ Claude Code diagnostics (real-bug batch; isolation audit, stop reasons, cost, ha
  },
  "runs_with_backgrounded_command": 28,
  "outcomes_with_backgrounded_command": {
-  "possible_new_bug": 4,
   "correct_no_bug": 9,
-  "miss": 5,
+  "detection": 4,
   "inconclusive": 6,
-  "detection": 4
+  "miss": 5,
+  "possible_new_bug": 4
  },
  "outcomes_without_backgrounded_command": {
-  "detection": 30,
-  "possible_new_bug": 4,
   "correct_no_bug": 19,
-  "miss": 6
+  "detection": 30,
+  "miss": 6,
+  "possible_new_bug": 4
  },
  "timeouts": [
   "ce@be1cdc17 run 2",
