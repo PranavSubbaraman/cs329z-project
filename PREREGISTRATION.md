@@ -289,6 +289,14 @@ been revised before any baseline run, and the revision recorded here.
         preregistered): a claim is a target hit if a field or violation that fails on the buggy commit passes on the
         fixed one. It differs from the rule above only when the claim's input also trips a co-resident bug on the
         fixed commit (E9).
+      - As run (2026-12-09, after the Claude Code batch of deviation 15; fixed before any of these runs): run index 0
+        of both conditions on the other 21 commits (42 runs, about $9 at $0.21 per run), the most the $11.84 left on
+        the key allows. Same driver, model, budgets and job-order seed; only run index 0 (`RUN_INDICES=0`), and no run
+        starts with less than $2 left on the key (`MIN_CREDIT=2`; the rest is held for the live demo). Reported in
+        addition to the focus tables, which stay as they are: each multi-claim condition against its published
+        single-claim condition at run index 0 on every commit where the multi-claim run finished (the focus commits
+        contribute their run 0). Runs skipped by the floor are listed.
+        - As run: all 42 finished, none skipped by the floor ($9.26 in all).
     - Scoring (`agent/score.py:score_multi`): every claim goes through the same trusted replay as a single claim.
       - A buggy run is a detection if at least one claim replays, and a target detection if a replaying claim does not
         also violate on the fixed commit.
@@ -297,3 +305,106 @@ been revised before any baseline run, and the revision recorded here.
       - Also reported: claims per run and unconfirmed claims, overall and on the focus commits (E1, E2, E9, P3), next to
         the published single-claim full and static runs (`scripts/summarize_multi.py`).
     - Reported as a supplementary analysis; the preregistered single-claim conditions stay primary.
+15. **2026-12-09, a Claude Code condition (after the final, expansion and multi-claim results; protocol fixed before any
+    run).**
+    - Why: every LLM condition so far runs in this project's own agent loop. This condition swaps the harness and keeps
+      everything else, to ask whether an off-the-shelf coding agent given the same model, sandbox, oracle and task text
+      does as well.
+    - Condition `claude_code`: Claude Code (CLI 2.1.329, headless `claude -p`) is the agent under test
+      (`agent/claude_code.py`, `scripts/run_claude_code.py`, budget hook `scripts/harness/cc_budget_hook.py`).
+      - Held fixed against the agent without Z3: the model (`anthropic/claude-sonnet-5.5` through OpenRouter, here its
+        Anthropic-compatible endpoint, with Claude Code's background calls set to the same model), the sandbox contents
+        (`agent/sandbox.py`), the oracle helpers, the shared guidance text (`COMMON`, `TESTING`), the rules, the budgets
+        (25 tool calls including the verdict, 10 minutes wall-clock, a note when 3 calls are left, up to two "continue"
+        nudges when the model stops without a verdict) and scoring (`agent/score.py`, single claim, trusted replay).
+      - Mapped: the agent's execution tools become Claude Code's Bash plus the same oracle helpers called from Python
+        (`replay`, `check_properties`, `grad_compare`); `submit_verdict` becomes writing `scratch/verdict.json`, counted as a
+        tool call like `submit_verdict`. A missing or invalid verdict file is `inconclusive`.
+      - Changed: Claude Code's own system prompt (the task text is appended to it), tools (Bash, Read, Grep, Glob, Write,
+        Edit; this build has no TodoWrite, and the hook would not count it), loop, context handling and default settings,
+        used as shipped. No subagents, web tools or MCP servers.
+      - The full agent's solver protocol (the loop rejects a first verdict without `equivalence_check`) has no Claude Code
+        equivalent and is not replicated, so the matched comparison is the agent without Z3. `oracle/symbolic.py` stays
+        importable in the sandbox, as it is for that agent.
+      - Execution seconds are the time inside Bash calls (between the pre- and post-tool hooks).
+    - Isolation: each run directory is outside the repository and gets a fresh HOME and config directory (none of the
+      user's CLAUDE.md, memory, plugins, skills, hooks or MCP servers). Flags: `--restricted`, `--permission-mode dontAsk`,
+      `--strict-mcp-config`. Bash runs in Claude Code's OS sandbox with no network, with reads denied under the user's
+      home and the temp directories except the run's own directory and the venv, and with no writes to the tree, `task/`
+      or `oracle/`. Every Python process gets the same audit-hook guard as the agent's executions. An isolation probe
+      (`scripts/run_claude_code.py --probe`, no task text) runs before any benchmark run. Afterwards, every run's tool
+      calls are checked for references outside the run, and flagged runs are reported, not dropped. The API key is
+      redacted from everything saved.
+    - Provider and cost: Claude Code sends no OpenRouter provider preferences, so the provider cannot be pinned per
+      request as in `agent/llm.py`. Its responses carry Anthropic-style message ids, not OpenRouter generation ids, so
+      per-call records cannot be looked up. The id format is logged as the provider signal (`msg_01...` from Anthropic's
+      API; a `vrtx` or `bdrk` tag from Vertex or Bedrock). Cost is Claude Code's list-price estimate from its result
+      events. On serial runs it is checked against the drop in the key's remaining limit. Claude Code's default extended
+      thinking stays on, and its thinking tokens are logged.
+    - Plumbing found by the isolation probe, before any benchmark run: denying reads of the `/tmp` symlink broke every
+      Bash command (Claude Code's cwd file is reached through it), so the read deny is on `/private/tmp`. Claude Code's
+      temp dir (`CLAUDE_CODE_TMPDIR`) must be a short path, or child processes fall back to the shared
+      `/tmp/claude-<uid>`, so each run gets `/tmp/kvc<id>`.
+    - Plumbing found by the first pilot run (TVD buggy, detected and localized): Claude Code's
+      `blockReadsOutsideWorkingDirectories` permission vetoed an ordinary command (`cd scratch && python -c ...`) that it
+      could not check statically, and told the model that similar commands would stay denied. That would handicap the
+      condition, and it duplicates two other layers: the OS sandbox enforces reads for Bash, and `--restricted` confines
+      the file tools. It is removed, and the probe is re-run with added Read and Grep checks on Claude Code's session
+      store and the shared temp directory.
+    - Runs: 3 per CPU-runnable real-bug commit (15 buggy, 14 fixed; 87 runs). Mutants are not run. As run
+      (2026-12-09): only $20.40 was left on the API key, against an estimated $16 for the batch (Claude Code cost 1.14
+      times the no-Z3 agent on the two TVD pilots). So the runs go in rounds, every commit's first run, then every
+      second, then every third (commits in an order shuffled with the fixed seed), and no run starts with less than $3
+      left on the key (`MIN_CREDIT=3`, `scripts/cc_batch.sh`). A stop therefore leaves complete rounds, and the report
+      says how many finished. Pilot runs that debug the runner (tag `cc-pilot`, on TVD only) are not scored in
+      the results. Any pilot change beyond plumbing (isolation, budget enforcement, logging) is recorded here before the
+      batch.
+    - Reported as a supplementary analysis, next to the published no-Z3 and full-agent runs.
+    - Cost accounting, found after the batch: Claude Code reports its estimate only in a session's result event, and
+      the 5 runs killed at the deadline have none, so they were logged at $0. `agent/claude_code.py:_usage` now prices
+      such a session from its assistant messages at the same list prices (recovered exactly from the batch's result
+      events): input-side tokens are exact, and output tokens, which stream events carry only partially, are
+      estimated at 0.66 per character of visible content (fitted on the finished sessions). The summary re-derives
+      the 5 runs from their traces: $0.45, for $8.52 in all against an $8.53 drop in the key's balance. No outcome
+      changes.
+    - Wall-clock sensitivity (2026-12-09, after the batch; fixed before any of these runs): all 6 inconclusive runs
+      were wall-clock timeouts on fixed commits, each after Claude Code's Bash tool had moved a long command to the
+      background. Those 6 (commit, run index) pairs are re-run once with 20 minutes instead of 10, everything else
+      unchanged (tag `cc-wallclock`, `results/claude_code/wallclock/`), only if at least $2.50 is left on the key
+      after the multi-claim extension of deviation 14 (about $1 expected). Reported as a sensitivity check next to
+      the batch; the batch's numbers are not changed.
+      - As run (2026-12-10): $2.59 was left, so all 6 ran (3 at a time, no run started below $1 left), $0.87 in all.
+    - Mutants (2026-12-10, after the batch, the wall-clock re-runs and the multi-claim extension of deviation 14; fixed
+      before any of these runs).
+      - Why: the real bugs are public, so the batch cannot tell the harness's skill apart from what the model
+        memorized; the mutants are the study's control for that. They were left out when the batch was planned for
+        budget: $20.40 was left against $16 estimated for the real bugs and about $4.50 more for the mutants. The batch
+        then cost $8.52, so they would have fit; the extension of deviation 14 was run with that money instead.
+      - Runs: the 27 mutants (11 original, 16 expansion), same runner, model, budgets (25 calls, 10 minutes), task text
+        and scoring as the batch (tag `cc-mutants`, `results/claude_code/mutants/`). Round-major as in the batch (every
+        mutant's run 0, then run 1, then run 2, mutants in the order shuffled with seed 329 by `scripts/cc_batch.sh`),
+        one run at a time (two threads), with the key-delta check on every run. No run starts with less than $0.20
+        left on the key (`MIN_CREDIT=0.20`). With $1.63 left (estimated $0.04 to $0.07 per run), that is about one round.
+      - Scoring: as for the other conditions on mutants, a detection needs a claim that replays on the mutant and
+        not on its base commit (the kill criterion); the localization target is the mutated line.
+      - A run that ends because the key ran out (a credit or key-limit error from the API in its trace) is listed and
+        not scored.
+      - Reported: Claude Code's run 0 against the no-Z3 and full agents' run 0 on the same mutants (all of them if the
+        round finishes, otherwise the ones that ran), later rounds in addition, next to the batch's real-bug numbers.
+        Supplementary, like the rest of this condition.
+      - As run, first attempt (2026-12-10): 5 runs finished (all detections, $0.32 by the key's balance). Every later
+        request was refused by OpenRouter (402, "requires more credits, or fewer max_tokens"): Claude Code asks for up
+        to 128000 output tokens per request, which at $10 per million is $1.28, and OpenRouter refuses a request the key
+        cannot pay for in full, so the effective floor was $1.28, not $0.20. The other 76 runs made no tool call and cost
+        nothing; they are kept in `results/claude_code/mutants/runs_402.jsonl`, listed, and not scored.
+      - Rerun of those 76 (fixed before any of them ran): the same jobs, in the same order, with Claude Code's output
+        cap set to 16000 tokens (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, via `KV_CC_MAX_OUTPUT_TOKENS`; a $0.16 reserve) and
+        no run starting with less than $0.25 left (`MIN_CREDIT=0.25`). The cap does not bind in practice: no finished
+        Claude Code session so far (the 87 batch runs, 6 wall-clock re-runs and the 5 mutant runs) produced more than
+        6371 output tokens in all. The 5 finished runs are kept uncapped. With $1.28 left, about 17 more runs fit, so
+        round 0 ends partway; the comparison is on the mutants that ran.
+      - As run (2026-12-11): 14 more runs finished before the floor, so 19 of the 27 mutants have run index 0 (the
+        first 19 in the shuffled order; not run: tvd mut11, mut12, mut15, ce mut16, mut23, mut26, mut53, flce mut100).
+        One more run (tvd@mut11tvd, run index 2) started on a balance reading that had not caught up with the last
+        run's spend, hit the 402 after 2 tool calls, and is listed and not scored. The mutant runs cost $1.47 by the
+        key's balance ($1.63 to $0.16).

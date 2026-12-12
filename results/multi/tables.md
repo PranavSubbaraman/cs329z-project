@@ -26,18 +26,64 @@ Per run, one letter per claim in order: T = replays and is the target bug (does 
 | P3 | flce@e44a5fe8 | buggy | TC TC TC | xTC TC CTC | T T C | T T T |
 | P3 | flce@9ac26bb8 | fixed | FF F F | F F F | F F F | F F F |
 
+## Run index 0 on every commit (2026-12-09 extension)
+
+Each multi-claim condition at run index 0 on every commit where its run finished, next to the published single-claim condition at run index 0 on the same commits (the focus commits contribute their run 0). Runs not started because of the credit floor: none.
+
+| condition | commits (buggy / fixed) | detection | target detection | first claim: detection | first claim: target | localized | false alarms | flags | claims/run | unconfirmed claims (buggy / fixed) | $/run | tool calls/run |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Full agent, up to 3 claims | 15 / 14 | 13 | 11 | 13 | 11 | 7 | 0 | 4 | 0.79 | 0 / 0 | 0.192 | 14.0 |
+| Full agent, 1 claim (published) | 15 / 14 | 14 | 11 | 14 | 11 | 9 | 0 | 5 | 0.66 | 0 / 0 | 0.190 | 13.5 |
+| Static review, up to 3 claims | 15 / 14 | 13 | 12 | 12 | 10 | 11 | 1 | 4 | 0.83 | 1 / 1 | 0.245 | 13.4 |
+| Static review, 1 claim (published) | 15 / 14 | 13 | 12 | 13 | 12 | 9 | 0 | 4 | 0.59 | 0 / 0 | 0.192 | 11.3 |
+
+Outside the focus commits, 1 run(s) passed `claims` as a JSON-encoded string that does not parse, so they count as submitting no claim: flce@395d6166 static_multi; 0 passed a string that parses and were re-normalized.
+
+Run 0 per commit where multi and single claim differ (letters as above; single claim: T target, C co-resident, - none on buggy; F flag, x false alarm, - none on fixed):
+
+| commit | side | condition | multi | single |
+|---|---|---|---|---|
+| layer_norm@e064108e | buggy | full_multi | - | T |
+| sparsemax@864fe141 | buggy | full_multi | T | C |
+| sparsemax@8d4fba6d | fixed | full_multi | - | F |
+| flce@395d6166 | buggy | static_multi | - | T |
+| group_norm@f8546cd2 | buggy | static_multi | CCC | - |
+| sparsemax@864fe141 | buggy | static_multi | CT | C |
+| sparsemax@8d4fba6d | fixed | static_multi | x | - |
+
 ## Per instance
 
 | instance | side | full_multi | static_multi |
 |---|---|---|---|
+| tvd@39adfeef | buggy | T | T |
+| tvd@559d33e7 | fixed | - | - |
+| flce@395d6166 | buggy | TT | - |
+| flce@ae47958e | fixed | - | - |
 | flce@e44a5fe8 | buggy | TC TC TC | xTC TC CTC |
 | flce@9ac26bb8 | fixed | FF F F | F F F |
+| ce@8c7a5078 | buggy | T | T |
 | ce@91ae44ae | buggy | C CT T | T - T |
 | ce@be1cdc17 | fixed | F - F | F F F |
 | sparsemax@864fe141 | buggy | T C C | CT C C |
 | sparsemax@1baabcf8 | fixed | F F F | F F F |
+| sparsemax@c46f7937 | buggy | T | T |
+| sparsemax@8d4fba6d | fixed | - | x |
+| kl_div@66f27ee4 | buggy | T | T |
+| kl_div@c46f7937 | fixed | - | - |
+| jsd@b5bcace9 | buggy | T | T |
+| jsd@5b828eef | fixed | - | - |
+| rope@37607058 | buggy | T | T |
+| rope@ff8d8dc4 | fixed | - | - |
+| poly_norm@88ad0c69 | buggy | T | T |
+| poly_norm@6ce504c3 | fixed | - | - |
+| tiled_mlp@b62881ac | buggy | TT | T |
+| tiled_mlp@5b930b8b | fixed | - | - |
 | group_norm@f8546cd2 | buggy | CC CC CC | CCC CCC CCC |
 | group_norm@387698b5 | fixed | FF - FF | FF - FFF |
+| layer_norm@e064108e | buggy | - | T |
+| layer_norm@0c9e8ad0 | fixed | - | - |
+| rms_norm@0a627007 | buggy | - | - |
+| rms_norm@7d54ff88 | fixed | - | - |
 
 ## Sensitivity: field-level target rule (not preregistered)
 

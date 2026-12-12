@@ -238,6 +238,38 @@ def agg(rs, n_buggy):
             "told_keep_looking": sum(bool(r.get("told_keep_looking")) for r in rs)}
 
 
+def round0(rs_all, all_insts):
+    """Run index 0: each multi-claim condition on the commits where its run 0 finished, against the published
+    single-claim condition's run 0 on the same commits."""
+    import re
+    skipped = []
+    for f in sorted(OUT.glob("stream*.log")):
+        skipped += [" ".join(m.groups()) for m in re.finditer(r"skip (\S+) (\S+) (\d) \(less than", f.read_text())]
+    out = {"skipped": skipped, "by_condition": {}, "differ": []}
+    for c in CONDS:
+        mine = [r for r in rs_all if r["condition"] == c and r["run_index"] == 0]
+        insts = {r["instance"] for r in mine}
+        pub = [r for r in published(insts) if r["condition"] == SINGLE[c] and r["run_index"] == 0]
+        nb = sum(side_info(i)[1] == "buggy" for i in insts)
+        out["by_condition"][c] = {c: agg(mine, nb), SINGLE[c]: agg(pub, nb)}
+        out["by_condition"][c]["commits"] = sorted(insts)
+        pm = {r["instance"]: r for r in pub}
+        for r in sorted(mine, key=lambda r: r["instance"]):
+            p = pm.get(r["instance"])
+            if not p:
+                continue
+            if r["side"] == "buggy":
+                single = "T" if p["target_detection"] else "C" if p["detection"] else "-"
+                same = (r["detection"], r["target_detection"]) == (p["detection"], p["target_detection"])
+            else:
+                single = "F" if p["flag"] else "x" if p["false_alarm"] else "-"
+                same = (r["flag"], r["false_alarm"]) == (p["flag"], p["false_alarm"])
+            if not same:
+                out["differ"].append({"instance": r["instance"], "side": r["side"], "condition": c,
+                                      "multi": claim_str(r), "single": single})
+    return out
+
+
 def claim_str(r):
     """Per-run claim summary: T = replays, target; C = replays, also violates on the fixed commit; F = replays on a
     fixed commit (flag); x = does not replay; '-' = no claim."""
@@ -265,9 +297,13 @@ def main():
     logged = json.loads(json.dumps(runs))
     renorm = [] if a.as_logged else renormalize(runs)
     cache = load_cache()
-    rs = rows(runs, set(insts), cache, not a.no_target_replay)
+    all_insts = list(insts)
+    rs_all = rows(runs, set(insts), cache, not a.no_target_replay)
     (OUT / "target_replay.json").write_text(json.dumps(cache, indent=1, sort_keys=True))
-    # rates and the single-claim comparison cover only the commits that have multi-claim runs
+    # the focus tables cover the focus commits (3 runs each); the 2026-12-09 extension ran run index 0 on the other
+    # commits, which is reported in its own section against the published single-claim run 0 (deviation 14)
+    focus = {i for p in FOCUS.values() for i in p}
+    rs = [r for r in rs_all if r["instance"] in focus]
     subset = len({r["instance"] for r in rs}) < len(insts)
     insts = [i for i in insts if any(r["instance"] == i for r in rs)]
     n_buggy = sum(side_info(i)[1] == "buggy" for i in insts)
@@ -280,7 +316,9 @@ def main():
         A_logged = {c: agg([r for r in rl if r["condition"] == c], n_buggy) for c in CONDS if any(r["condition"] == c for r in rl)}
     else:
         A_logged = None
+    R0 = round0(rs_all, all_insts)
     summary = {"instances": insts, "subset": subset, "n_buggy": n_buggy, "aggregate": A, "renormalized_runs": renorm,
+               "round0": R0,
                "malformed_claims_runs": [r["run_id"] for r in runs if r.get("malformed_claims")],
                "aggregate_as_logged": A_logged, "rows": rs}
     (OUT / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
@@ -338,18 +376,63 @@ def main():
                 else:
                     cells.append(" ".join("F" if r["flag"] else "x" if r["false_alarm"] else "-" for r in rr))
             L.append(f"| {p} | {inst} | {side_info(inst)[1]} | " + " | ".join(cells) + " |")
+    L += ["", "## Run index 0 on every commit (2026-12-09 extension)", "",
+          "Each multi-claim condition at run index 0 on every commit where its run finished, next to the published "
+          "single-claim condition at run index 0 on the same commits (the focus commits contribute their run 0). "
+          f"Runs not started because of the credit floor: {R0['skipped'] or 'none'}.", "",
+          "| condition | commits (buggy / fixed) | detection | target detection | first claim: detection | "
+          "first claim: target | localized | false alarms | flags | claims/run | unconfirmed claims (buggy / fixed) | "
+          "$/run | tool calls/run |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for c in CONDS:
+        for cc in (c, SINGLE[c]):
+            g = R0["by_condition"].get(c, {}).get(cc)
+            if not g:
+                continue
+            L.append(f"| {NAME[cc]} | {g['buggy_runs']} / {g['fixed_runs']} | {g['detections']} | "
+                     f"{g['target_detections']} | {g['first_detections']} | {g['first_target_detections']} | "
+                     f"{g['localized']} | {g['false_alarms']} | {g['flags']} | {g['claims_per_run']:.2f} | "
+                     f"{g['unconfirmed_claims_buggy']} / {g['unconfirmed_claims_fixed']} | {g['cost_per_run']:.3f} | "
+                     f"{g['tool_calls_per_run']:.1f} |")
+    bad0 = [r for r in runs if r.get("malformed_claims") and r["run_index"] == 0 and r["instance_id"] not in focus]
+    ren0 = [r for r in runs if r.get("renormalized") and r["run_index"] == 0 and r["instance_id"] not in focus]
+    R0["malformed_claims_runs"] = [f"{r['instance_id']} {r['condition']}" for r in bad0]
+    R0["renormalized_runs"] = [f"{r['instance_id']} {r['condition']}" for r in ren0]
+    L += ["", f"Outside the focus commits, {len(bad0)} run(s) passed `claims` as a JSON-encoded string that does not parse, "
+          "so they count as submitting no claim" + (": " + ", ".join(R0["malformed_claims_runs"]) if bad0 else "") +
+          f"; {len(ren0)} passed a string that parses and were re-normalized" +
+          (": " + ", ".join(R0["renormalized_runs"]) if ren0 else "") + "."]
+    L += ["", "Run 0 per commit where multi and single claim differ (letters as above; single claim: T target, "
+          "C co-resident, - none on buggy; F flag, x false alarm, - none on fixed):", "",
+          "| commit | side | condition | multi | single |", "|---|---|---|---|---|"]
+    for d in R0["differ"]:
+        L.append(f"| {d['instance']} | {d['side']} | {d['condition']} | {d['multi']} | {d['single']} |")
     L += ["", "## Per instance", "", "| instance | side | full_multi | static_multi |", "|---|---|---|---|"]
+    rs = rs_all
+    insts = [i for i in all_insts if any(r["instance"] == i for r in rs_all)]
     for inst in insts:
         cells = []
         for c in CONDS:
             rr = sorted([r for r in rs if r["instance"] == inst and r["condition"] == c], key=lambda r: r["run_index"])
             cells.append(" ".join(claim_str(r) for r in rr))
         L.append(f"| {inst} | {side_info(inst)[1]} | " + " | ".join(cells) + " |")
-    FL, F = field_section(runs, insts, n_buggy)
+    FL, F = field_section([r for r in runs if r["instance_id"] in focus], [i for i in insts if i in focus], n_buggy)
     L += FL
     summary["field_target"] = F
     (OUT / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     (OUT / "tables.md").write_text("\n".join(L) + "\n")
+    # report/tables/multi_r0.tex: rows of the run-index-0 table (Appendix "Every commit, one run")
+    tex = []
+    for c in CONDS:
+        for cc in (c, SINGLE[c]):
+            g = R0["by_condition"][c][cc]
+            tex.append(f"{NAME[cc].replace(' (published)', '')} & {g['detections']} & {g['target_detections']} "
+                       f"({g['first_target_detections']}) & {g['localized']} & {g['false_alarms']} & {g['flags']} & "
+                       f"{g['claims_per_run']:.2f} & {g['cost_per_run']:.2f} \\\\")
+    head = ["\\begin{tabular}{lccccccc}", "\\toprule",
+            "condition & detection & target (claim 1) & localized & false alarms & flags & claims/run & \\$/run \\\\",
+            "\\midrule"]
+    if (ROOT / "report" / "tables").exists():  # local report directory, not in the repository
+        (ROOT / "report" / "tables" / "multi_r0.tex").write_text("\n".join(head + tex + ["\\bottomrule", "\\end{tabular}"]) + "\n")
     print("\n".join(L[:12]))
 
 

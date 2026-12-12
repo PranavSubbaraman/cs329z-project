@@ -23,11 +23,11 @@ OUT="${OUT:-$ROOT/results/final}"; mkdir -p "$OUT/runs_parts" "$OUT/random"
 INSTANCES="${INSTANCES:-$DEFAULT_INSTANCES}"
 export KV_PY="$PY"
 TAG="${TAG:-final}"
-jobs_for() {  # conditions... -> shuffled "instance condition run_index" lines
+jobs_for() {  # conditions... -> shuffled "instance condition run_index" lines (RUN_INDICES, default "0 1 2")
   "$PY" - "$@" <<PYEOF
 import random, sys
 conds = sys.argv[1:]
-jobs = [(i, c, k) for i in "$INSTANCES".split() for c in conds for k in range(3)]
+jobs = [(i, c, k) for i in "$INSTANCES".split() for c in conds for k in [int(x) for x in "${RUN_INDICES:-0 1 2}".split()]]
 random.Random(329).shuffle(jobs)
 for j in jobs: print(*j)
 PYEOF
