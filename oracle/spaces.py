@@ -71,6 +71,8 @@ def _upstream(rng, reduced: bool):
 
 def sample(kernel: str, rng: random.Random, seed: int) -> dict:
     """One random spec from the kernel's documented in-scope domain."""
+    if kernel in _EXT:
+        return _EXT[kernel].sample(rng, seed)
     if kernel == "tvd":
         BT, V = _logu_int(rng, 1, 64), _logu_int(rng, 1, 4096)
         dp, dq = rng.choice([("float32", "float32"), ("bfloat16", "float32"), ("float32", "bfloat16")])
@@ -143,6 +145,11 @@ def sample(kernel: str, rng: random.Random, seed: int) -> dict:
 
 def example_spec(kernel: str) -> dict:
     """A small, ordinary in-scope call (a starting point for writing specs)."""
+    if kernel in _EXT:
+        ex = _EXT[kernel].example_spec()
+        ex.setdefault("upstream", {"kind": "ones"})
+        ex.setdefault("seed", 0)
+        return ex
     ex = {
         "tvd": {"tensors": {"p": {"shape": [4, 16], "dtype": "float32", "init": {"kind": "softmax"}},
                             "q": {"shape": [4, 16], "dtype": "float32", "init": {"kind": "softmax"}}},
@@ -163,3 +170,28 @@ def example_spec(kernel: str) -> dict:
     ex.setdefault("upstream", {"kind": "ones"})
     ex.setdefault("seed", 0)
     return ex
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Kernels added later live in oracle/kernels_ext/<name>.py, one self-contained module each, defining NAME, ARGS (as
+# above), SCOPE_LAYOUTS (list), sample(rng, seed), example_spec() and default_cases() (small symbolic cases, as in
+# oracle.symbolic.default_cases). They register themselves here on import.
+# ---------------------------------------------------------------------------------------------------------------------
+_EXT: dict = {}
+
+
+def _load_ext():
+    import importlib
+    import pkgutil
+
+    from . import kernels_ext
+    for m in sorted(pkgutil.iter_modules(kernels_ext.__path__), key=lambda m: m.name):
+        if m.name.startswith("_"):
+            continue
+        mod = importlib.import_module(f"{kernels_ext.__name__}.{m.name}")
+        ARGS[mod.NAME] = mod.ARGS
+        SCOPE_LAYOUTS[mod.NAME] = list(mod.SCOPE_LAYOUTS)
+        _EXT[mod.NAME] = mod
+
+
+_load_ext()

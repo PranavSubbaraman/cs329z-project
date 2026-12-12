@@ -21,11 +21,11 @@ ORDER = ["tvd@39adfeef", "tvd@559d33e7", "flce@395d6166", "flce@ae47958e", "flce
 
 def side_of():
     pairs = json.loads((ROOT / "harness_only" / "labels.json").read_text())["pairs"]
-    out = {}
+    out = {}  # keyed by kernel@commit: one commit can belong to pairs of different kernels (5b828eef: fljsd and jsd)
     for p in pairs:
-        out[p["buggy"][:8]] = (p["pair_id"], "buggy", p["bug_class"])
+        out[f"{p['kernel']}@{p['buggy'][:8]}"] = (p["pair_id"], "buggy", p["bug_class"])
         if p.get("fixed"):
-            out[p["fixed"][:8]] = (p["pair_id"], "fixed", p["bug_class"])
+            out[f"{p['kernel']}@{p['fixed'][:8]}"] = (p["pair_id"], "fixed", p["bug_class"])
     return out
 
 
@@ -64,7 +64,7 @@ def main():
 
     rows = []
     for inst in ORDER:
-        pair, side, cls = sides[inst.split("@")[1]]
+        pair, side, cls = sides[inst]
         row = {"instance": inst, "pair": pair, "class": cls, "side": side, "liger_tests": liger_tests(inst)}
         rr = random_result(inst)
         if rr:

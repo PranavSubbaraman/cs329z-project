@@ -1,0 +1,75 @@
+Fix tiled MLP parameter gradients with frozen inputs (#1520)
+
+## Summary
+
+Tiled MLP weights are hidden inside a module and a Python parameter list
+passed to a custom autograd Function. When the input does not require
+gradients, the output has no autograd dependency on those weights: a
+downstream trainable layer can backpropagate successfully while the MLP
+receives no gradients. With a differentiable input,
+`autograd.grad(output.sum(), weight, allow_unused=True)` also returns
+`None` because the weights are absent from the outer graph.
+
+Use non-reentrant checkpointing for each sequence shard. This records
+parameter dependencies and lets the outer autograd engine accumulate
+gradients, while still recomputing one shard at a time during backward.
+Both frozen-input training and `autograd.grad` now produce the expected
+weight gradients.
+
+- Preserve `apply_tiled_mlp(...)` and `LigerTiledMLPFunction.apply(...)`
+call signatures. The latter becomes a compatibility entry point rather
+than a custom autograd node. `compute_params` remains accepted;
+parameter dependencies are discovered from the computation.
+- Keep automatic shard selection, sequence-axis chunking, and
+concatenated outputs.
+- Reuse the same Python tiling implementation from the cuTile entry
+point, which had the same parameter-list issue. The callback continues
+to select its activation kernels.
+
+A two-dimensional identity linear layer with input `torch.ones(1, 4, 2)`
+demonstrates the change: with a downstream trainable scalar, the
+original MLP weight gradient is `None` and an SGD step with lr=0.1
+changes no weights. After this fix the gradient is `[[4, 4], [4, 4]]`
+and each weight updates by 0.4, matching ordinary PyTorch.
+
+## Testing Done
+
+- Hardware Type: NVIDIA RTX A1000 Laptop GPU (4 GiB); PyTorch
+2.13.0+cu130.
+- [x] `make checkstyle` and `git diff --check`.
+- [x] Existing `test/transformers/test_tiled_mlp.py`: **48 passed, 24
+skipped** (existing BF16 exclusions).
+- [x] **135 local regression checks passed**, kept outside this
+production-only PR. They cover frozen/differentiable inputs, backward
+and `autograd.grad`, gradient accumulation, unused/frozen parameters,
+optional parameter lists, non-contiguous inputs/weights, uneven and
+automatic sharding, gradcheck, parameter hooks, nested checkpointing,
+inference, and the compatibility entry points. This includes 32 real
+CUDA SwiGLU/GEGLU wrapper cases in FP32/BF16, with 2D/3D inputs.
+- [x] Two-rank CPU DDP/Gloo matched reference weight gradients over two
+iterations with frozen inputs.
+- [x] `torch.compile(backend="aot_eager", fullgraph=True)` matched eager
+outputs and gradients with frozen inputs.
+- [ ] Full `make test` and `make test-convergence` were not run;
+validation is focused on tiled MLP correctness and the autograd
+integrations above. No model-level convergence claim.
+
+Used the existing tiled MLP benchmark functions on two sizes that fit
+the local GPU, comparing the original implementation, this change, and
+untiled Liger. BF16, batch size 2, 4 shards, differentiable inputs; full
+forward + backward medians:
+
+| T / H / I | MLP | Original ms | Fixed ms | Original peak MiB | Fixed
+peak MiB | Untiled peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1024 / 128 / 512 | SwiGLU | 0.78 | 2.44 | 21.75 | 22.25 | 27.13 |
+| 1024 / 128 / 512 | GEGLU | 0.89 | 2.27 | 21.75 | 22.25 | 27.13 |
+| 4096 / 512 / 2048 | SwiGLU | 12.72 | 12.06 | 104.25 | 112.25 | 190.25
+|
+| 4096 / 512 / 2048 | GEGLU | 12.78 | 12.13 | 104.25 | 112.25 | 190.25 |
+
+Checkpoint bookkeeping adds measurable overhead for the small cases, and
+peak memory is slightly higher than the original tiled path. The larger
+cases retain substantial memory savings relative to untiled Liger. These
+are local microbenchmarks, not end-to-end training measurements.
+Forward-only and backward-only measurements were also collected.
